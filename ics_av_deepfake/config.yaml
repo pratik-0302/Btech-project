@@ -1,0 +1,53 @@
+# ICS-AV deepfake detection — LipSyncTimit integration
+# Paper: Intra-modal and Cross-modal Synchronization (ICCV 2025)
+
+paths:
+  manifest: manifest.csv
+  # Root folder containing LipSyncTimit_dataset relpaths from manifest
+  dataset_root: /Users/partiksuryavanshi/Downloads/btp/LipSyncTimitDataset
+  output_dir: runs
+
+data:
+  num_frames: 64          # temporal length Tv (uniform sample)
+  frame_size: 224
+  fps: 25.0
+  sample_rate: 16000
+  n_mels: 80
+  hop_length: 160         # 10 ms at 16 kHz -> aligns ~25 fps video
+
+sync:
+  tau: 15                 # max temporal shift (paper)
+  segment_size: 15        # local attention window (paper)
+  sigma: 1.5              # Gaussian target std (paper)
+  variant: sparse_encoder # sparse_encoder | decoder
+
+model:
+  feature_dim: 256
+  sync_layers: 2
+  classifier_levels: 2
+
+train_pretrain:
+  batch_size: 4
+  epochs: 30
+  lr: 1.0e-4
+  weight_decay: 1.0e-4
+  num_workers: 0
+  # Stage 1 uses ONLY real videos
+  filter:
+    label: "1"
+    category: RealVideo
+
+train_classify:
+  batch_size: 8
+  epochs: 20
+  lr: 1.0e-4
+  weight_decay: 1.0e-4
+  num_workers: 0
+  freeze_pretrain: true
+
+eval:
+  # Cross-manipulation splits on LipSyncTimit fake categories
+  manipulation_groups:
+    FVFA: FakeVideo-FakeAudio
+    FVRA_LRS2: FakeVideo-LRS2Audio
+    FVRA_ORIG: FakeVideo-OriginalAudio
