@@ -6,6 +6,8 @@
 
 An implementation and adaptation of **Intra-modal and Cross-modal Synchronization for Audio-visual Deepfake Detection and Temporal Localization (ICS-AV)** (ICCV 2025) applied to the **LipSyncTIMIT** dataset.
 
+> **Scope:** This project implements the paper's Sec. 3.1 (intra-/cross-modal synchronization pretraining) and Sec. 3.2 (deepfake classification) only. The paper's Sec. 3.3 temporal localization module (boundary/confidence maps, BA-TFD+-style fusion, NMS) is **not implemented**. Additionally, this project pretrains and classifies on the same dataset (LipSyncTIMIT, via its own train/val/test splits), whereas the paper pretrains on VoxCeleb2/LRS2 and evaluates classification cross-dataset on FakeAVCeleb/KoDF/DFDC. Reported metrics here are therefore **not directly comparable** to the paper's benchmark numbers — this is a paper-faithful implementation of the *methodology* in Sections 3.1–3.2, evaluated under a different experimental protocol with lighter-weight encoder backbones (see `ics_av/encoders.py`).
+
 ---
 
 ## 📌 Project Overview

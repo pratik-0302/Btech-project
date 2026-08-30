@@ -39,6 +39,7 @@ def main() -> None:
         variant=sync_cfg["variant"],
         sync_layers=model_cfg["sync_layers"],
         n_mels=cfg["data"]["n_mels"],
+        intra_target_renormalize=sync_cfg.get("intra_target_renormalize", False),
     ).to(device)
 
     loader = make_loader(

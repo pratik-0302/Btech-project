@@ -8,7 +8,14 @@ import torch.nn.functional as F
 
 
 class SparseWindowAttention(nn.Module):
-    """Window-level conv attention (Fig. 2b, inspired by TriDet [45])."""
+    """Window-level conv attention (Fig. 2b, inspired by TriDet [45]).
+
+    Per layer, following Fig. 2b: LayerNorm -> sparse window-conv attention
+    (shared depthwise, independent pointwise "Convw" branches gated together)
+    -> residual -> GroupNorm -> FFN -> residual. LayerNorm operates on the
+    channel dim so it is applied in (B, T, D) layout; the conv branches need
+    (B, D, T), so we transpose around them.
+    """
 
     def __init__(self, dim: int, window: int, num_layers: int = 2):
         super().__init__()
@@ -18,6 +25,7 @@ class SparseWindowAttention(nn.Module):
             self.layers.append(
                 nn.ModuleDict(
                     {
+                        "ln": nn.LayerNorm(dim),
                         "dw": nn.Conv1d(dim, dim, kernel_size=window, padding=window // 2, groups=dim),
                         "pw1": nn.Conv1d(dim, dim, kernel_size=1),
                         "pw2": nn.Conv1d(dim, dim, kernel_size=1),
@@ -33,16 +41,19 @@ class SparseWindowAttention(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: (B, T, D)
-        h = x.transpose(1, 2).contiguous()  # (B, D, T)
+        h = x
         for layer in self.layers:
             residual = h
-            y = layer["dw"](h)
-            y = layer["pw1"](y) * torch.sigmoid(layer["pw2"](h))
-            y = layer["gn"](y)
+            normed = layer["ln"](h)  # (B, T, D) pre-norm, per Fig. 2b
+            c = normed.transpose(1, 2).contiguous()  # (B, D, T) for conv branches
+            shared = layer["dw"](c)  # shared depthwise output feeds both Convw branches
+            signal = layer["pw1"](shared)
+            gate = torch.sigmoid(layer["pw2"](shared))
+            y = (signal * gate).transpose(1, 2).contiguous()  # (B, T, D)
+            y = layer["gn"](y.transpose(1, 2).contiguous()).transpose(1, 2).contiguous()
             h = residual + y
-            t = h.transpose(1, 2).contiguous()
-            h = h + layer["ff"](t).transpose(1, 2).contiguous()
-        return h.transpose(1, 2).contiguous()
+            h = h + layer["ff"](h)
+        return h
 
 
 class DecoderSyncBlock(nn.Module):
@@ -62,6 +73,12 @@ class DecoderSyncBlock(nn.Module):
         self.decoder = nn.TransformerDecoder(layer, num_layers=num_layers)
 
     def _band_mask(self, length: int, device: torch.device) -> torch.Tensor:
+        """k-band mask over the (query=primary, key=secondary) cross-attention grid.
+
+        Shape (Tq, Tk) = (length, length): True at (i, j) means primary frame i
+        is NOT allowed to attend to secondary frame j. Since primary and shifted
+        secondary share the same temporal length Tv, this is a square band mask.
+        """
         k = self.segment_size // 2
         idx = torch.arange(length, device=device)
         dist = (idx.unsqueeze(1) - idx.unsqueeze(0)).abs()
@@ -69,8 +86,13 @@ class DecoderSyncBlock(nn.Module):
         return mask
 
     def forward(self, primary: torch.Tensor, secondary: torch.Tensor) -> torch.Tensor:
+        # Paper: k-band mask restricts primary(query) -> secondary(key/value)
+        # cross-attention to a local segment. In nn.TransformerDecoder this is
+        # the memory attention, so the mask must be passed as memory_mask, not
+        # tgt_mask (which would instead mask self-attention among primary
+        # tokens and leave cross-attention to secondary completely unmasked).
         mask = self._band_mask(primary.size(1), primary.device)
-        return self.decoder(primary, secondary, tgt_mask=mask)
+        return self.decoder(primary, secondary, memory_mask=mask)
 
 
 class SynchronizationModel(nn.Module):
@@ -103,6 +125,20 @@ class SynchronizationModel(nn.Module):
             raise ValueError(f"Unknown sync variant: {variant}")
 
     def _shift_secondary(self, secondary: torch.Tensor, shift: int) -> torch.Tensor:
+        """Temporally shift the secondary sequence by `shift` frames.
+
+        Boundary handling: the paper does not specify how out-of-range
+        frames at the sequence edges should be handled when shifting by up
+        to +/-tau. We use edge-replication (repeat the first/last frame to
+        fill the vacated positions) rather than e.g. reflect-padding or
+        dropping/masking boundary frames from the loss. This is a disclosed
+        implementation choice, not a paper-specified behavior: with a short
+        clip (e.g. num_frames=64) and tau=15, a non-trivial fraction of
+        frames near each edge see a partially or fully replicated secondary
+        sequence, which can bias the synchronization score to look
+        artificially high near the boundaries. Kept as-is intentionally;
+        see the implementation review for the tradeoffs.
+        """
         if shift == 0:
             return secondary
         if shift > 0:

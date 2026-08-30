@@ -20,11 +20,19 @@ sync:
   segment_size: 15        # local attention window (paper)
   sigma: 1.5              # Gaussian target std (paper)
   variant: sparse_encoder # sparse_encoder | decoder
+  # Eq. 3 (T_intra = max(Psi(-1,...), Psi(+1,...))) does not specify whether
+  # the combined target should be re-normalized to sum to 1. Default (false)
+  # keeps the literal max() reading; true renormalizes so L_VV/L_AA can reach
+  # zero. See gaussian_targets.py docstring for the full explanation.
+  intra_target_renormalize: false
 
 model:
   feature_dim: 256
   sync_layers: 2
   classifier_levels: 2
+  # Must match data.num_frames: the classification head flattens over the
+  # full temporal axis (Sec. 3.2), so it requires a fixed T at train/eval.
+  classifier_num_frames: 64
 
 train_pretrain:
   batch_size: 4

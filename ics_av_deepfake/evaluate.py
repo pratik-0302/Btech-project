@@ -89,6 +89,7 @@ def main() -> None:
     classifier = DeepfakeClassifier(
         feature_dim=model_cfg["feature_dim"],
         levels=model_cfg["classifier_levels"],
+        num_frames=model_cfg.get("classifier_num_frames", cfg["data"]["num_frames"]),
     ).to(device)
     classifier.load_state_dict(
         load_checkpoint(Path(args.classifier_ckpt), map_location=device)["model_state"]
