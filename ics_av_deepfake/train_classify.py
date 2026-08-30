@@ -19,7 +19,7 @@ from ics_av.utils import load_checkpoint, load_config, make_loader, save_checkpo
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="ICS-AV stage-2 classification")
     p.add_argument("--config", default="config.yaml")
-    p.add_argument("--pretrain-ckpt", default="runs/pretrain/pretrain_final.pt")
+    p.add_argument("--pretrain-ckpt", default="runs/pretrain/best.pt")
     dev_default = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     p.add_argument("--device", default=dev_default)
     return p.parse_args()
@@ -89,7 +89,10 @@ def main() -> None:
     ).to(device)
 
     ckpt = load_checkpoint(Path(args.pretrain_ckpt), map_location=device)
-    pretrain.load_state_dict(ckpt["model_state"])
+    # Stage-1 checkpoints are written by train_pretrain.py's save_training_state
+    # (key: "model_state_dict"). Fall back to the older "model_state" key for
+    # any checkpoint saved before this format change.
+    pretrain.load_state_dict(ckpt.get("model_state_dict", ckpt.get("model_state")))
 
     if train_cfg.get("freeze_pretrain", True):
         for p in pretrain.parameters():

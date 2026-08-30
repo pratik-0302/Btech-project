@@ -19,7 +19,7 @@ from ics_av.utils import load_checkpoint, load_config, make_loader
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="ICS-AV evaluation")
     p.add_argument("--config", default="config.yaml")
-    p.add_argument("--pretrain-ckpt", default="runs/pretrain/pretrain_final.pt")
+    p.add_argument("--pretrain-ckpt", default="runs/pretrain/best.pt")
     p.add_argument("--classifier-ckpt", default="runs/classify/classifier_best.pt")
     p.add_argument("--split", default="test")
     dev_default = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
@@ -84,7 +84,8 @@ def main() -> None:
         sync_layers=model_cfg["sync_layers"],
         n_mels=cfg["data"]["n_mels"],
     ).to(device)
-    pretrain.load_state_dict(load_checkpoint(Path(args.pretrain_ckpt), map_location=device)["model_state"])
+    _pretrain_ckpt = load_checkpoint(Path(args.pretrain_ckpt), map_location=device)
+    pretrain.load_state_dict(_pretrain_ckpt.get("model_state_dict", _pretrain_ckpt.get("model_state")))
 
     classifier = DeepfakeClassifier(
         feature_dim=model_cfg["feature_dim"],

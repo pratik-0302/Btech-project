@@ -73,9 +73,73 @@ def make_loader(
 
 
 def save_checkpoint(path: Path, **payload: Any) -> None:
+    """Atomic-ish checkpoint save: write to a temp file then rename.
+
+    Writing to a `.tmp` path first and renaming avoids leaving a truncated/
+    corrupt checkpoint on disk if the process is killed (e.g. a Colab
+    disconnect) mid-write, which would otherwise break --resume.
+    """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(payload, path)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp_path)
+    tmp_path.replace(path)
 
 
 def load_checkpoint(path: Path, map_location: str | torch.device = "cpu") -> dict[str, Any]:
-    return torch.load(path, map_location=map_location)
+    return torch.load(path, map_location=map_location, weights_only=False)
+
+
+def save_training_state(
+    path: Path,
+    *,
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    epoch: int,
+    best_val_loss: float,
+    config: dict[str, Any],
+    seed: int,
+    scheduler: Any = None,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Save a full resumable training checkpoint (Stage-1 pretraining).
+
+    Contains everything --resume needs: model/optimizer/scheduler state,
+    the epoch just completed, the best validation loss seen so far, the
+    full run config, and the random seed the run was started with.
+    """
+    payload: dict[str, Any] = {
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
+        "epoch": epoch,
+        "best_val_loss": best_val_loss,
+        "config": config,
+        "seed": seed,
+    }
+    if extra:
+        payload.update(extra)
+    save_checkpoint(path, **payload)
+
+
+def load_training_state(
+    path: Path,
+    *,
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer | None = None,
+    scheduler: Any = None,
+    map_location: str | torch.device = "cpu",
+) -> dict[str, Any]:
+    """Load a checkpoint written by save_training_state and restore in-place.
+
+    Returns the raw checkpoint dict so callers can read back epoch/
+    best_val_loss/seed/config. Restores model (always), optimizer and
+    scheduler (if provided and present in the checkpoint) in-place.
+    """
+    ckpt = load_checkpoint(path, map_location=map_location)
+    model.load_state_dict(ckpt["model_state_dict"])
+    if optimizer is not None and ckpt.get("optimizer_state_dict") is not None:
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+    if scheduler is not None and ckpt.get("scheduler_state_dict") is not None:
+        scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+    return ckpt
