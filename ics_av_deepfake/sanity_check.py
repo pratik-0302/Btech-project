@@ -133,7 +133,7 @@ def run_variant(variant: str, cfg: dict, dataset_root: Path, manifest: Path, dev
             variant=variant,
             sync_layers=model_cfg["sync_layers"],
             n_mels=data_cfg["n_mels"],
-            intra_target_renormalize=sync_cfg.get("intra_target_renormalize", False),
+            intra_target_renormalize=sync_cfg.get("intra_target_renormalize", True),
         ).to(device)
         check("PretrainModel construction", True)
     except Exception as e:

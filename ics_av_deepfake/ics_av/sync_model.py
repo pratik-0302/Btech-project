@@ -7,53 +7,90 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class SparseWindowAttention(nn.Module):
-    """Window-level conv attention (Fig. 2b, inspired by TriDet [45]).
+class SparseAttentionEncoder(nn.Module):
+    """One layer of window-level sparse attention — exact port of the
+    authors' reference implementation (model/transformer.py::SparseAttentionEncoder,
+    github.com/AshutoshAnshul/ics-av-deepfake). This is the ground-truth
+    reference architecture, verified directly against the authors' source
+    (not inferred from Fig. 2b's diagram alone): LayerNorm sharing and
+    padding-mask semantics (True=padded/invalid, False=valid) were
+    independently confirmed by tracing pretrain_model.py's sync_single_loss
+    and SyncModelSparse's shift-padding logic before this was written.
 
-    Per layer, following Fig. 2b: LayerNorm -> sparse window-conv attention
-    (shared depthwise, independent pointwise "Convw" branches gated together)
-    -> residual -> GroupNorm -> FFN -> residual. LayerNorm operates on the
-    channel dim so it is applied in (B, T, D) layout; the conv branches need
-    (B, D, T), so we transpose around them.
+    feature_dim here is the CONCATENATED video+audio width (2 * per-modality
+    f), matching how the reference constructs it:
+    SparseAttentionEncoder(feature_dim=2*feature_size, kernel_size=segment_size).
     """
 
-    def __init__(self, dim: int, window: int, num_layers: int = 2):
+    def __init__(self, feature_dim: int, kernel_size: int, num_groups: int = 8):
         super().__init__()
-        self.window = window
-        self.layers = nn.ModuleList()
-        for _ in range(num_layers):
-            self.layers.append(
-                nn.ModuleDict(
-                    {
-                        "ln": nn.LayerNorm(dim),
-                        "dw": nn.Conv1d(dim, dim, kernel_size=window, padding=window // 2, groups=dim),
-                        "pw1": nn.Conv1d(dim, dim, kernel_size=1),
-                        "pw2": nn.Conv1d(dim, dim, kernel_size=1),
-                        "gn": nn.GroupNorm(8, dim),
-                        "ff": nn.Sequential(
-                            nn.Linear(dim, dim * 2),
-                            nn.ReLU(inplace=True),
-                            nn.Linear(dim * 2, dim),
-                        ),
-                    }
-                )
-            )
+        self.feature_dim = feature_dim
+        self.kernel_size = kernel_size
+        self.padding = (kernel_size - 1) // 2
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (B, T, D)
-        h = x
-        for layer in self.layers:
-            residual = h
-            normed = layer["ln"](h)  # (B, T, D) pre-norm, per Fig. 2b
-            c = normed.transpose(1, 2).contiguous()  # (B, D, T) for conv branches
-            shared = layer["dw"](c)  # shared depthwise output feeds both Convw branches
-            signal = layer["pw1"](shared)
-            gate = torch.sigmoid(layer["pw2"](shared))
-            y = (signal * gate).transpose(1, 2).contiguous()  # (B, T, D)
-            y = layer["gn"](y.transpose(1, 2).contiguous()).transpose(1, 2).contiguous()
-            h = residual + y
-            h = h + layer["ff"](h)
-        return h
+        self.ln = nn.LayerNorm(feature_dim // 2)  # single instance, shared between video and audio
+
+        self.shared_conv_q = nn.Conv1d(
+            feature_dim // 2, feature_dim // 2, kernel_size,
+            padding=self.padding, groups=feature_dim // 2,
+        )
+        self.shared_conv_v = nn.Conv1d(
+            feature_dim // 2, feature_dim // 2, kernel_size,
+            padding=self.padding, groups=feature_dim // 2,
+        )
+
+        self.pointwise_conv_q = nn.Conv1d(feature_dim, feature_dim, kernel_size=1)
+        self.pointwise_conv_v = nn.Conv1d(feature_dim, feature_dim, kernel_size=1)
+
+        self.group_norm = nn.GroupNorm(num_groups, feature_dim)
+
+        self.residual_conv1 = nn.Conv1d(feature_dim, 2 * feature_dim, kernel_size=1)
+        self.residual_conv2 = nn.Conv1d(2 * feature_dim, feature_dim, kernel_size=1)
+
+    def forward(
+        self,
+        video_encoding: torch.Tensor,
+        audio_encoding: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # video_encoding, audio_encoding: (B, T, f)
+        video_encoding = self.ln(video_encoding)
+        audio_encoding = self.ln(audio_encoding)  # same self.ln instance as above
+
+        video_encoding = video_encoding.transpose(1, 2).contiguous()  # (B, f, T)
+        audio_encoding = audio_encoding.transpose(1, 2).contiguous()  # (B, f, T)
+
+        x = torch.cat([video_encoding, audio_encoding], dim=1)  # (B, 2f, T) -- residual base
+
+        video_q = self.shared_conv_q(video_encoding)  # (B, f, T)
+        audio_q = self.shared_conv_q(audio_encoding)  # (B, f, T) -- same weights as video_q
+        video_v = self.shared_conv_v(video_encoding)  # (B, f, T)
+        audio_v = self.shared_conv_v(audio_encoding)  # (B, f, T) -- same weights as video_v
+
+        q = torch.cat([video_q, audio_q], dim=1)  # (B, 2f, T)
+        v = torch.cat([video_v, audio_v], dim=1)  # (B, 2f, T)
+
+        q = self.pointwise_conv_q(q)  # (B, 2f, T)
+        v = self.pointwise_conv_v(v)  # (B, 2f, T) -- independent weights from pointwise_conv_q
+
+        if mask is not None:
+            # mask: (B, T), True = padded/invalid, False = valid (confirmed
+            # against reference pretrain_model.py's sync_single_loss and
+            # SyncModelSparse's shift-padding usage). ~mask -> True/1 at
+            # valid positions, zeroing out q/v at invalid ones.
+            m = (~mask).unsqueeze(1).to(q.dtype)  # (B, 1, T)
+            q = q * m
+            v = v * m
+
+        attention_result = q * v  # (B, 2f, T) -- plain elementwise multiply, no sigmoid
+
+        x = x + attention_result  # residual #1
+
+        residual = F.relu(self.residual_conv1(self.group_norm(x)))
+        residual = self.residual_conv2(residual)
+        x = x + residual  # residual #2
+
+        return x.transpose(1, 2).contiguous()  # (B, T, 2f)
 
 
 class DecoderSyncBlock(nn.Module):
@@ -114,15 +151,38 @@ class SynchronizationModel(nn.Module):
         self.tau = tau
         self.segment_size = segment_size
         self.variant = variant
+        self.feature_dim = feature_dim  # needed to split (B,T,2f) back into two (B,T,f) halves between layers
 
         if variant == "decoder":
             self.block = DecoderSyncBlock(feature_dim, segment_size, sync_layers)
             self.score = nn.Linear(feature_dim, 1)
         elif variant == "sparse_encoder":
-            self.block = SparseWindowAttention(feature_dim * 2, segment_size, sync_layers)
-            self.score = nn.Linear(feature_dim * 2, 1)
+            self.sparse_layers = nn.ModuleList(
+                [SparseAttentionEncoder(feature_dim * 2, segment_size) for _ in range(sync_layers)]
+            )
+            # Reference score head (model/sync_model.py::SyncModelSparse.linear_layers):
+            # three chained linears, no activation between them.
+            self.score = nn.Sequential(
+                nn.Linear(feature_dim * 2, 256),
+                nn.Linear(256, 64),
+                nn.Linear(64, 1),
+            )
         else:
             raise ValueError(f"Unknown sync variant: {variant}")
+
+    def _run_sparse_stack(
+        self, video_feat: torch.Tensor, audio_feat: torch.Tensor, mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Run the stacked SparseAttentionEncoder layers, re-splitting the
+        concatenated (B,T,2f) output into (B,T,f) video/audio halves between
+        layers, exactly as SyncModelSparse.forward does in the reference.
+        """
+        x_feat = None
+        for layer in self.sparse_layers:
+            x_feat = layer(video_feat, audio_feat, mask)
+            video_feat = x_feat[..., : self.feature_dim]
+            audio_feat = x_feat[..., self.feature_dim :]
+        return x_feat  # (B, T, 2f)
 
     def _shift_secondary(self, secondary: torch.Tensor, shift: int) -> torch.Tensor:
         """Temporally shift the secondary sequence by `shift` frames.
@@ -160,9 +220,8 @@ class SynchronizationModel(nn.Module):
                 sim = F.cosine_similarity(out, s, dim=-1, eps=1e-8)
                 logits.append(sim.unsqueeze(-1))
             else:
-                fused = torch.cat([primary, s], dim=-1).contiguous()
-                out = self.block(fused)
-                logits.append(self.score(out))
+                x_feat = self._run_sparse_stack(primary, s)
+                logits.append(self.score(x_feat))
 
         phi = torch.cat(logits, dim=-1).contiguous()  # (B, T, 2*tau+1)
         if self.variant == "sparse_encoder":
@@ -175,6 +234,5 @@ class SynchronizationModel(nn.Module):
         s = self._shift_secondary(secondary, 0)
         if self.variant == "decoder":
             return self.block(primary, s)
-        fused = torch.cat([primary, s], dim=-1)
-        out = self.block(fused)
-        return out[..., : primary.size(-1)]
+        x_feat = self._run_sparse_stack(primary, s)
+        return x_feat[..., : primary.size(-1)]

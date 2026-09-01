@@ -39,13 +39,15 @@ class PretrainModel(nn.Module):
         variant: str = "sparse_encoder",
         sync_layers: int = 2,
         n_mels: int = 80,
-        intra_target_renormalize: bool = False,
+        intra_target_renormalize: bool = True,
     ):
         super().__init__()
         self.tau = tau
         self.sigma = sigma
-        # See gaussian_targets.intra_modal_target docstring: literal Eq. 3
-        # (default, False) vs. an explicit sum-to-1 renormalized variant.
+        # Default True: matches the authors' reference implementation
+        # (model/pretrain_model.py::sync_kl_loss), which unconditionally
+        # renormalizes the VV/AA target to sum to 1 after max(). See
+        # gaussian_targets.intra_modal_target_renormalized docstring.
         self.intra_target_renormalize = intra_target_renormalize
 
         self.visual_encoder = VisualEncoder(feature_dim)

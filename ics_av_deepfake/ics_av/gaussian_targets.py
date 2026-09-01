@@ -47,28 +47,19 @@ def cross_modal_target(tau: int, sigma: float, device: torch.device) -> torch.Te
 
 
 def intra_modal_target(tau: int, sigma: float, device: torch.device) -> torch.Tensor:
-    """Intra-modal target: max(Psi(-1,...), Psi(+1,...)) (Eq. 3).
+    """Intra-modal target: max(Psi(-1,...), Psi(+1,...)) (Eq. 3), literal
+    reading with NO renormalization after the max().
 
-    NORMALIZATION AMBIGUITY (documented, not silently resolved):
-    The paper defines T_intra = max(Psi(-1, sigma, -tau, +tau; x),
-    Psi(+1, sigma, -tau, +tau; x)) but does not state whether each Psi is
-    pre-normalized to sum to 1 over the truncated domain, or left as a
-    standard normal density (which would not sum to 1 over a truncated
-    integer support either). Taking an elementwise max of two components
-    that each individually sum to 1 yields a combined target T_intra whose
-    total mass is close to 2 (exactly 2 minus the overlap near shift 0),
-    which is intentionally NOT re-normalized to sum to 1 here: the paper
-    writes Eq. 3 as a plain max() of two Psi terms with no explicit
-    re-normalization step, so we keep that as our default/literal reading
-    of Eq. 3 rather than adding a normalization the paper does not state.
+    The paper's Eq. 3 alone does not state whether the combined max() should
+    be renormalized to sum to 1. This literal (non-renormalized) reading
+    yields a target whose total mass is close to 2 (exactly 2 minus the
+    overlap near shift 0), which Gamma_VV/Gamma_AA (softmax outputs, always
+    sum to 1) can never exactly match -- an irreducible MSE floor results.
 
-    This does mean Gamma_VV/Gamma_AA (softmax outputs, sum to 1 by
-    construction) can never exactly match T_intra's total mass, and Eq. 4's
-    MSE loss will have an irreducible floor from this mass mismatch. If you
-    want L_VV/L_AA to be minimizable to zero, renormalize T_intra to sum to
-    1 by passing renormalize=True; this is an explicit, documented
-    deviation from a literal reading of Eq. 3, not a hidden change to the
-    loss's behavior.
+    This is NOT what the authors' reference implementation does (see
+    intra_modal_target_renormalized) -- kept here only for reference/
+    comparison purposes. Do not use this as the default; see
+    PretrainModel's intra_target_renormalize flag, which is True by default.
     """
     t_neg = truncated_normal_target(tau, mean=-1.0, sigma=sigma, device=device)
     t_pos = truncated_normal_target(tau, mean=1.0, sigma=sigma, device=device)
@@ -77,13 +68,19 @@ def intra_modal_target(tau: int, sigma: float, device: torch.device) -> torch.Te
 
 
 def intra_modal_target_renormalized(tau: int, sigma: float, device: torch.device) -> torch.Tensor:
-    """Same as intra_modal_target, but re-normalized to sum to 1.
+    """Same as intra_modal_target, but re-normalized to sum to 1 -- this is
+    the authors' reference behavior, not merely an alternative reading.
 
-    Optional alternative reading of Eq. 3 that makes T_intra directly
-    comparable in total mass to the softmax output Gamma_VV/Gamma_AA. Not
-    used by default; see the normalization-ambiguity note on
-    intra_modal_target for rationale. Enable explicitly via
-    sync.intra_target_renormalize: true in config if desired.
+    Confirmed directly against the authors' reference implementation
+    (model/pretrain_model.py::sync_kl_loss, github.com/AshutoshAnshul/
+    ics-av-deepfake): after computing
+    gaussian_target = torch.maximum(gaussian_targets(..., center-1, ...),
+                                     gaussian_targets(..., center+1, ...)),
+    the reference unconditionally divides by gaussian_target.sum() before
+    using it as the MSE target. There is no non-renormalized code path in
+    the reference -- this is not an optional/ambiguous choice on their end.
+    This is therefore the DEFAULT used by PretrainModel
+    (intra_target_renormalize=True), matching the reference exactly.
     """
     t_intra = intra_modal_target(tau, sigma, device)
     return t_intra / t_intra.sum().clamp_min(1e-8)
