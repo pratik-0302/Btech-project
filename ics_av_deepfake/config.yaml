@@ -31,7 +31,8 @@ sync:
 model:
   feature_dim: 256
   sync_layers: 2
-  classifier_levels: 2
+  # K=3 in the reference implementation (model/class_model.py's default).
+  classifier_levels: 3
   # Must match data.num_frames: the classification head flattens over the
   # full temporal axis (Sec. 3.2), so it requires a fixed T at train/eval.
   classifier_num_frames: 64

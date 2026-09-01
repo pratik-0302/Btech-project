@@ -184,43 +184,56 @@ class SynchronizationModel(nn.Module):
             audio_feat = x_feat[..., self.feature_dim :]
         return x_feat  # (B, T, 2f)
 
-    def _shift_secondary(self, secondary: torch.Tensor, shift: int) -> torch.Tensor:
-        """Temporally shift the secondary sequence by `shift` frames.
+    def _shift_secondary(
+        self, secondary: torch.Tensor, shift: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Temporally shift the secondary sequence by `shift` frames, exact
+        port of the authors' reference implementation
+        (model/sync_model.py::SyncModelSparse.forward, shift block,
+        github.com/AshutoshAnshul/ics-av-deepfake): shift>0 drops the first
+        `shift` frames and zero-pads the tail; shift<0 drops the last
+        |shift| frames and zero-pads the head. T is preserved.
 
-        Boundary handling: the paper does not specify how out-of-range
-        frames at the sequence edges should be handled when shifting by up
-        to +/-tau. We use edge-replication (repeat the first/last frame to
-        fill the vacated positions) rather than e.g. reflect-padding or
-        dropping/masking boundary frames from the loss. This is a disclosed
-        implementation choice, not a paper-specified behavior: with a short
-        clip (e.g. num_frames=64) and tau=15, a non-trivial fraction of
-        frames near each edge see a partially or fully replicated secondary
-        sequence, which can bias the synchronization score to look
-        artificially high near the boundaries. Kept as-is intentionally;
-        see the implementation review for the tradeoffs.
+        Also returns a (B,T) bool padding_mask (True = shift-induced
+        padding, False = valid), marking exactly the zero-padded positions.
+        This project has no dataset-level valid-length mask (every sample
+        is uniformly resampled to a fixed num_frames), so the mask always
+        starts fresh as all-False for each call, rather than being
+        threaded/mutated across shift iterations the way the reference
+        does -- there is no prior "already invalid" state to combine with,
+        and no reason to reproduce the reference's own internal
+        in-place-vs-reassignment asymmetry between its shift<0/shift>0
+        branches.
         """
+        b, t, _ = secondary.shape
+        padding_mask = torch.zeros(b, t, dtype=torch.bool, device=secondary.device)
+
         if shift == 0:
-            return secondary
+            return secondary, padding_mask
+
         if shift > 0:
-            pad = secondary[:, :1, :].expand(-1, shift, -1).contiguous()
-            shifted = torch.cat([pad, secondary[:, :-shift, :].contiguous()], dim=1).contiguous()
+            pad = torch.zeros(b, shift, secondary.size(-1), dtype=secondary.dtype, device=secondary.device)
+            shifted = torch.cat([secondary[:, shift:, :], pad], dim=1)
+            padding_mask[:, t - shift :] = True
         else:
             s = -shift
-            pad = secondary[:, -1:, :].expand(-1, s, -1).contiguous()
-            shifted = torch.cat([secondary[:, s:, :].contiguous(), pad], dim=1).contiguous()
-        return shifted
+            pad = torch.zeros(b, s, secondary.size(-1), dtype=secondary.dtype, device=secondary.device)
+            shifted = torch.cat([pad, secondary[:, :shift, :]], dim=1)
+            padding_mask[:, :s] = True
+
+        return shifted, padding_mask
 
     def forward(self, primary: torch.Tensor, secondary: torch.Tensor) -> torch.Tensor:
         b, t, d = primary.shape
         logits = []
         for shift in range(-self.tau, self.tau + 1):
-            s = self._shift_secondary(secondary, shift)
+            s, mask = self._shift_secondary(secondary, shift)
             if self.variant == "decoder":
                 out = self.block(primary, s)
                 sim = F.cosine_similarity(out, s, dim=-1, eps=1e-8)
                 logits.append(sim.unsqueeze(-1))
             else:
-                x_feat = self._run_sparse_stack(primary, s)
+                x_feat = self._run_sparse_stack(primary, s, mask)
                 logits.append(self.score(x_feat))
 
         phi = torch.cat(logits, dim=-1).contiguous()  # (B, T, 2*tau+1)
@@ -230,9 +243,28 @@ class SynchronizationModel(nn.Module):
         return gamma
 
     def infer_features(self, primary: torch.Tensor, secondary: torch.Tensor) -> torch.Tensor:
-        """Cross-modal embedding z^(0) used in stage-2 (decoder output or fused features)."""
-        s = self._shift_secondary(secondary, 0)
+        """Cross-modal embedding z^(0) used in stage-2 (decoder output or fused features).
+
+        z^(0) is deliberately taken at shift=0 (the paper's literal definition
+        of z^(0): "the inference from the cross-modal attention model"),
+        NOT at the reference's `i==0` loop iteration
+        (model/pretrain_model.py::ConsistencyPretrainEncoderModel.forward,
+        which passes shift=i-context_size and captures av_hidden_feat at
+        i==0, i.e. shift=-context_size=-15). That reference behavior looks
+        like an off-by-construction bug (i==context_size, the loop's middle
+        iteration, would be shift=0) rather than an intentional design
+        choice, so it is not reproduced here.
+
+        For the sparse_encoder variant, the full (B,T,2f) fused
+        video+audio output is returned (NOT sliced down to f) -- this
+        matches the reference's SyncModelSparse.forward, whose second
+        return value (x_feat) is (B,T,2f), and matches class_model.py's own
+        comment instructing users to project this 2f-wide feature down to
+        d_model via a Linear(2*d_model, d_model), rather than discarding
+        half of it. The projection down to f now happens in the
+        classifier (DeepfakeClassifier.linear_av), not here.
+        """
+        s, mask = self._shift_secondary(secondary, 0)
         if self.variant == "decoder":
             return self.block(primary, s)
-        x_feat = self._run_sparse_stack(primary, s)
-        return x_feat[..., : primary.size(-1)]
+        return self._run_sparse_stack(primary, s, mask)

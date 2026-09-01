@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import random
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
 from tqdm import tqdm
 
 from ics_av.classifier import DeepfakeClassifier
@@ -20,9 +23,18 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="ICS-AV stage-2 classification")
     p.add_argument("--config", default="config.yaml")
     p.add_argument("--pretrain-ckpt", default="runs/pretrain/best.pt")
+    p.add_argument("--seed", type=int, default=42)
     dev_default = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     p.add_argument("--device", default=dev_default)
     return p.parse_args()
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 @torch.no_grad()
@@ -74,6 +86,8 @@ def main() -> None:
     cfg = load_config(args.config)
     device = torch.device(args.device)
 
+    set_seed(args.seed)
+
     sync_cfg = cfg["sync"]
     model_cfg = cfg["model"]
     train_cfg = cfg["train_classify"]
@@ -108,6 +122,9 @@ def main() -> None:
     val_loader = make_loader(cfg, split="val", shuffle=False, batch_size=train_cfg["batch_size"])
 
     opt = AdamW(classifier.parameters(), lr=train_cfg["lr"], weight_decay=train_cfg["weight_decay"])
+    # Matches the authors' reference (model/class_model.py::
+    # ClassificationModel.configure_optimizers): AdamW + CosineAnnealingLR.
+    scheduler = CosineAnnealingLR(opt, T_max=1000, eta_min=1e-5)
     out_dir = Path(cfg["paths"]["output_dir"]) / "classify"
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -115,8 +132,9 @@ def main() -> None:
     for epoch in range(1, train_cfg["epochs"] + 1):
         tr_loss, tr_acc = run_epoch(pretrain, classifier, train_loader, device, optimizer=opt)
         _, val_acc = run_epoch(pretrain, classifier, val_loader, device, optimizer=None)
+        scheduler.step()
         print(
-            f"Epoch {epoch} | train_loss={tr_loss:.4f} train_acc={tr_acc:.3f} val_acc={val_acc:.3f}"
+            f"Epoch {epoch} | train_loss={tr_loss:.4f} train_acc={tr_acc:.3f} val_acc={val_acc:.3f} lr={opt.param_groups[0]['lr']:.2e}"
         )
 
         if val_acc >= best_acc:

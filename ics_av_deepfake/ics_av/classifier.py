@@ -1,4 +1,12 @@
-"""Stage-2 deepfake classifier with alternating cross-attention (Fig. 3)."""
+"""Stage-2 deepfake classifier with alternating cross-attention (Fig. 3).
+
+Architecture ported from the authors' reference implementation
+(model/class_model.py::ClassificationModel,
+github.com/AshutoshAnshul/ics-av-deepfake) rather than inferred from the
+paper's Sec. 3.2 prose alone, per the classification reference-to-code
+audit. Deviations from the reference are documented inline at the
+specific point they occur.
+"""
 
 from __future__ import annotations
 
@@ -7,110 +15,172 @@ import torch.nn as nn
 
 
 class AlternatingCrossAttention(nn.Module):
-    """L levels of (cross-attn with visual, cross-attn with audio, FFN) -> x(l) (Fig. 3)."""
+    """K levels of (cross-attn with v, cross-attn with a, Linear readout).
 
-    def __init__(self, dim: int, levels: int = 2, nhead: int = 4, ffn_hidden: int | None = None):
+    Exact port of ClassificationModel's decoder_layers_1/decoder_layers_2/
+    linear_layers (class_model.py:40-51, 113-117): each level runs
+    TransformerDecoderLayer(av, v) then TransformerDecoderLayer(prev, a),
+    both post-norm (norm_first=False, PyTorch's default -- the reference
+    never sets norm_first) with dropout=0.1 (reference default), then
+    projects the level's output through a single bare Linear (no
+    activation) collected into a list for later concatenation. The running
+    `output` (not the per-level Linear projection) is threaded to the next
+    level, matching the reference exactly.
+    """
+
+    def __init__(self, dim: int, levels: int = 3, nhead: int = 4, readout_dim: int = 256):
         super().__init__()
         self.levels = levels
-        hidden = ffn_hidden or dim * 2
         self.v_decoders = nn.ModuleList()
         self.a_decoders = nn.ModuleList()
-        self.projections = nn.ModuleList()
+        self.readouts = nn.ModuleList()
         for _ in range(levels):
             v_layer = nn.TransformerDecoderLayer(
-                d_model=dim, nhead=nhead, dim_feedforward=dim * 2, batch_first=True, norm_first=True, dropout=0.0
+                d_model=dim, nhead=nhead, dim_feedforward=dim * 2,
+                dropout=0.1, batch_first=True, norm_first=False,
             )
             a_layer = nn.TransformerDecoderLayer(
-                d_model=dim, nhead=nhead, dim_feedforward=dim * 2, batch_first=True, norm_first=True, dropout=0.0
+                d_model=dim, nhead=nhead, dim_feedforward=dim * 2,
+                dropout=0.1, batch_first=True, norm_first=False,
             )
             self.v_decoders.append(nn.TransformerDecoder(v_layer, num_layers=1))
             self.a_decoders.append(nn.TransformerDecoder(a_layer, num_layers=1))
-            # Per-level readout is an FFN (Sec. 3.2: "output z(l) is passed
-            # through a feed-forward network to generate features x(l)"),
-            # not a single linear projection.
-            self.projections.append(
-                nn.Sequential(
-                    nn.Linear(dim, hidden),
-                    nn.ReLU(inplace=True),
-                    nn.Linear(hidden, dim),
-                )
-            )
+            # Reference: a single bare Linear per level, no activation
+            # (class_model.py:49-51), not an FFN.
+            self.readouts.append(nn.Linear(dim, readout_dim))
 
     def forward(
         self,
-        z0: torch.Tensor,
-        visual: torch.Tensor,
-        audio: torch.Tensor,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        z = z0
+        av: torch.Tensor,
+        v: torch.Tensor,
+        a: torch.Tensor,
+    ) -> list[torch.Tensor]:
+        output = av
         level_feats: list[torch.Tensor] = []
-        for v_dec, a_dec, ffn in zip(self.v_decoders, self.a_decoders, self.projections):
-            z = v_dec(z, visual)
-            z = a_dec(z, audio)
-            level_feats.append(ffn(z))
-        return z, level_feats
+        for v_dec, a_dec, readout in zip(self.v_decoders, self.a_decoders, self.readouts):
+            output = v_dec(output, v)
+            output = a_dec(output, a)
+            level_feats.append(readout(output))
+        return level_feats
 
 
 class ClassificationHead(nn.Module):
-    """Linear -> 4x Conv1D blocks -> flatten -> 2x Linear (Sec. 3.2).
+    """Linear(T,T) over time -> 4x strided Conv1D -> flatten -> 2x Linear.
 
-    Sec. 3.2: "a linear layer, followed by four blocks of 1-d convolutions,
-    each of output channels [2f, f, f/2, f/4]... ReLU activations, flatten
-    function, and 2 linear layers of output dimension 128 and 1". Flatten
-    (not pooling) is used so the classifier sees every temporal position of
-    the L*f-channel fused feature explicitly, preserving frame-level
-    synchronization signal instead of averaging it away. This requires a
-    fixed number of frames T at both train and eval time (T = num_frames
-    from the dataset/config, e.g. 64).
+    Exact port of ClassificationModel's tail (class_model.py:53-69,
+    122-134): after concatenating the K level readouts, permute to
+    (B,C,T), apply a Linear over the TEMPORAL axis (linear_transform),
+    then 4 stride-2 Conv1d+ReLU blocks that progressively downsample T by
+    16x (e.g. 64->32->16->8->4), flatten, and project to a single logit
+    via 2 linear layers.
+
+    NOTE: `linear_transform` (a Linear mixing values across time
+    positions, applied per-channel) is present in the reference code but
+    is NOT described anywhere in the paper's Sec. 3.2 prose ("a linear
+    layer, followed by four blocks of 1-d convolutions...") -- that prose
+    most naturally reads as a per-frame channel-mixing linear, not a
+    time-axis one. This is a case where the reference implementation and
+    the paper's text plausibly disagree; per project decision, the
+    reference's actual time-axis Linear(T,T) is implemented here as
+    ground truth, not the paper-prose reading used in an earlier version
+    of this file (which had a per-frame Linear on the channel axis
+    instead).
+
+    Also note: the reference's padding_mask multiply (class_model.py:122,
+    `x = x * (~padding_mask.unsqueeze(-1))`) is NOT implemented here --
+    this project's dataset has no valid-length/padding-mask concept
+    (every sample is uniformly resampled to a fixed num_frames), so there
+    is no mask to multiply by; adding dataset-level padding-mask
+    infrastructure is explicitly out of scope for this change.
     """
 
-    def __init__(self, in_channels: int, feature_dim: int, num_frames: int):
+    def __init__(self, in_channels: int, linear_layer_out: int, num_frames: int):
         super().__init__()
         self.num_frames = num_frames
-        # Initial linear layer, applied per-frame on the channel dimension
-        # before the 1-D conv stack (channel ordering along T is unchanged).
-        self.input_proj = nn.Linear(in_channels, in_channels)
 
-        channels = [2 * feature_dim, feature_dim, feature_dim // 2, feature_dim // 4]
-        layers: list[nn.Module] = []
-        prev = in_channels
-        for ch in channels:
-            layers.extend([nn.Conv1d(prev, ch, kernel_size=3, padding=1), nn.ReLU(inplace=True)])
-            prev = ch
-        self.conv = nn.Sequential(*layers)
+        # Reference: Linear(max_len, max_len) applied on the time axis
+        # after permuting to (B, C, T) -- this project's fixed num_frames
+        # is the equivalent of the reference's max_len.
+        self.linear_transform = nn.Linear(num_frames, num_frames)
+
+        # Reference conv channel progression (class_model.py:56-59):
+        # K*linear_layer_out -> 2*linear_layer_out -> linear_layer_out ->
+        # linear_layer_out//2 -> linear_layer_out//4, each stride=2.
+        self.conv1 = nn.Conv1d(in_channels, 2 * linear_layer_out, kernel_size=3, stride=2, padding=1)
+        self.conv2 = nn.Conv1d(2 * linear_layer_out, linear_layer_out, kernel_size=3, stride=2, padding=1)
+        self.conv3 = nn.Conv1d(linear_layer_out, linear_layer_out // 2, kernel_size=3, stride=2, padding=1)
+        self.conv4 = nn.Conv1d(linear_layer_out // 2, linear_layer_out // 4, kernel_size=3, stride=2, padding=1)
+        self.relu = nn.ReLU()
+
+        # Reference: conv_output_size = max_len // 16 (+1 if not divisible),
+        # since 4 stride-2 convs downsample T by 16x total.
+        conv_output_size = num_frames // 16
+        if num_frames % 16 != 0:
+            conv_output_size += 1
+        linear_size = linear_layer_out // 4
 
         self.flatten = nn.Flatten(start_dim=1)
-        self.fc1 = nn.Linear(prev * num_frames, 128)
+        self.fc1 = nn.Linear(linear_size * conv_output_size, 128)
         self.fc2 = nn.Linear(128, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (B, L*D, T)
-        t = x.size(-1)
+        # x: (B, T, K*linear_layer_out)
+        t = x.size(1)
         if t != self.num_frames:
             raise ValueError(
                 f"ClassificationHead expects a fixed T={self.num_frames} frames "
-                f"(flatten requires a fixed input size), got T={t}."
+                f"(linear_transform and the flatten size require a fixed input size), got T={t}."
             )
-        x = self.input_proj(x.transpose(1, 2).contiguous()).transpose(1, 2).contiguous()
-        x = self.conv(x)
+        x = x.transpose(1, 2).contiguous()  # (B, K*linear_layer_out, T)
+        x = self.linear_transform(x)  # Linear over the TIME axis, shape unchanged
+        x = self.relu(self.conv1(x))
+        x = self.relu(self.conv2(x))
+        x = self.relu(self.conv3(x))
+        x = self.relu(self.conv4(x))
         x = self.flatten(x)
-        x = torch.relu(self.fc1(x))
-        return self.fc2(x).squeeze(-1)
+        x = self.relu(self.fc1(x))
+        return self.fc2(x).squeeze(-1)  # (B,) -- kept as a flat logit (not reference's (B,1))
+        # to match this project's existing BCEWithLogitsLoss(logits, labels)
+        # call in train_classify.py/evaluate.py, which expects (B,) to
+        # match labels' shape; mathematically equivalent to the
+        # reference's (B,1) + labels.unsqueeze(1) convention.
 
 
 class DeepfakeClassifier(nn.Module):
-    def __init__(self, feature_dim: int = 256, levels: int = 2, num_frames: int = 64):
+    def __init__(
+        self,
+        feature_dim: int = 256,
+        levels: int = 3,
+        num_frames: int = 64,
+        linear_layer_out: int | None = None,
+    ):
         super().__init__()
-        self.fusion = AlternatingCrossAttention(feature_dim, levels=levels)
+        linear_layer_out = linear_layer_out or feature_dim
+
+        # Reference (class_model.py:35): "convert this to nn.Linear(2*d_model,
+        # d_model) in case using sparse encoder variant" -- z0 (av) is
+        # (B,T,2f) for the sparse_encoder variant, so linear_av projects
+        # 2f -> f (d_model). v/a (visual/audio) are already f-wide.
+        self.linear_av = nn.Linear(feature_dim * 2, feature_dim)
+        self.linear_v = nn.Linear(feature_dim, feature_dim)
+        self.linear_a = nn.Linear(feature_dim, feature_dim)
+
+        self.fusion = AlternatingCrossAttention(feature_dim, levels=levels, readout_dim=linear_layer_out)
         self.head = ClassificationHead(
-            in_channels=feature_dim * levels, feature_dim=feature_dim, num_frames=num_frames
+            in_channels=levels * linear_layer_out,
+            linear_layer_out=linear_layer_out,
+            num_frames=num_frames,
         )
 
     def forward(self, features: dict[str, torch.Tensor]) -> torch.Tensor:
-        z0 = features["cross_modal"]
-        visual = features["visual"]
-        audio = features["audio"]
-        _, level_feats = self.fusion(z0, visual, audio)
-        stacked = torch.cat(level_feats, dim=-1)  # (B, T, L*D)
-        x = stacked.transpose(1, 2).contiguous()  # (B, L*D, T)
-        return self.head(x)
+        z0 = features["cross_modal"]  # (B, T, 2f)
+        visual = features["visual"]  # (B, T, f)
+        audio = features["audio"]  # (B, T, f)
+
+        av = self.linear_av(z0)  # (B, T, f)
+        v = self.linear_v(visual)  # (B, T, f)
+        a = self.linear_a(audio)  # (B, T, f)
+
+        level_feats = self.fusion(av, v, a)
+        stacked = torch.cat(level_feats, dim=-1)  # (B, T, levels*linear_layer_out)
+        return self.head(stacked)

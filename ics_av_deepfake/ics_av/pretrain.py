@@ -50,7 +50,7 @@ class PretrainModel(nn.Module):
         # gaussian_targets.intra_modal_target_renormalized docstring.
         self.intra_target_renormalize = intra_target_renormalize
 
-        self.visual_encoder = VisualEncoder(feature_dim)
+        self.visual_encoder = VisualEncoder(feature_dim, segment_size=segment_size)
         self.audio_encoder = AudioEncoder(n_mels=n_mels, feature_dim=feature_dim)
 
         sync_kwargs = dict(
@@ -109,6 +109,11 @@ class PretrainModel(nn.Module):
         synchronization outputs are intentionally not returned; the paper's
         ablation (Sec. 4.3) found raw unimodal embeddings (v, a) outperform
         VV/AA sync features for stage-2, so v and a are used directly.
+
+        "cross_modal" (z(0)) is (B,T,2f) for the sparse_encoder variant --
+        the full VA fused width, not sliced down to f. The projection down
+        to the classifier's d_model happens in DeepfakeClassifier.linear_av,
+        matching the reference's class_model.py convention.
         """
         v, a = self.encode(frames, mel)
         z_va = self.va_sync.infer_features(v, a)

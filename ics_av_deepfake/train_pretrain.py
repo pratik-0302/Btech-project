@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.optim import AdamW
+from torch.optim.lr_scheduler import ReduceLROnPlateau
 from tqdm import tqdm
 
 from ics_av.pretrain import PretrainModel
@@ -118,10 +119,10 @@ def main() -> None:
     )
 
     opt = AdamW(model.parameters(), lr=train_cfg["lr"], weight_decay=train_cfg["weight_decay"])
-    # No LR scheduler is configured for Stage-1 pretraining (unchanged from
-    # before). scheduler_state_dict is stored as None in checkpoints to keep
-    # the checkpoint format ready if a scheduler is added later.
-    scheduler = None
+    # Matches the authors' reference (model/pretrain_model.py::
+    # ConsistencyPretrainEncoderModel.configure_optimizers): AdamW +
+    # ReduceLROnPlateau monitored on val_loss.
+    scheduler = ReduceLROnPlateau(opt, factor=0.5, patience=3, min_lr=1e-8)
 
     out_dir = Path(cfg["paths"]["output_dir"]) / "pretrain"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -177,7 +178,8 @@ def main() -> None:
 
         train_avg = running / max(len(train_loader), 1)
         val_avg = run_validation(model, val_loader, device)
-        print(f"Epoch {epoch} | train_loss={train_avg:.4f} val_loss={val_avg:.4f}")
+        scheduler.step(val_avg)
+        print(f"Epoch {epoch} | train_loss={train_avg:.4f} val_loss={val_avg:.4f} lr={opt.param_groups[0]['lr']:.2e}")
 
         save_training_state(
             latest_path,
