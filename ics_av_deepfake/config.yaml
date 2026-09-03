@@ -50,7 +50,14 @@ train_pretrain:
 
 train_classify:
   batch_size: 8
-  epochs: 20
+  # Raised from 20: the Stage-2 tiny-overfit diagnostic (16 fixed samples,
+  # real GPU run) showed the classifier stays near-chance (~50% acc,
+  # BCE~0.693) through epoch 20 and only reaches full separation/100%
+  # accuracy around epoch 80-100, with noisy non-monotonic convergence in
+  # between. 20 epochs was confirmed too few to trust results from; not an
+  # architecture change, just enough training time for this classifier's
+  # actual optimization dynamics.
+  epochs: 100
   lr: 1.0e-4
   weight_decay: 1.0e-4
   num_workers: 0
