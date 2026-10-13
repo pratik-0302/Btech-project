@@ -1,0 +1,349 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb, amsthm}
+\usepackage{mathtools}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\DeclareMathOperator{\softmax}{softmax}
+\DeclareMathOperator{\sigmoid}{\sigma}
+\DeclareMathOperator{\LayerNorm}{LayerNorm}
+\DeclareMathOperator{\GroupNorm}{GroupNorm}
+\DeclareMathOperator{\ReLU}{ReLU}
+\DeclareMathOperator{\Concat}{Concat}
+
+\title{Mathematical Formulation of the ICS-AV Implementation\\
+\large Audio-Visual Deepfake Detection using Lip Synchronicity}
+\author{Sayantan Sarkar (2023EE10113) \and Partik (2023EE10264)\\
+Department of Electrical Engineering, IIT Delhi}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This note derives, from the actual code in \texttt{ics\_av\_deepfake/ics\_av/}, the mathematics implemented for the two-stage
+Intra-modal and Cross-modal Synchronization (ICS-AV) pipeline: (1) self-supervised synchronization pretraining
+(\texttt{pretrain.py}, \texttt{gaussian\_targets.py}, \texttt{sync\_model.py}) and (2) frozen-feature deepfake classification
+(\texttt{classifier.py}). Where the implementation deviates from the ICCV 2025 paper or from the authors' public reference
+code, the deviation is stated explicitly, since these are implementation decisions rather than paper-derived facts.
+\end{abstract}
+
+\tableofcontents
+
+% ============================================================
+\section{Problem Setup and Notation}
+% ============================================================
+
+Let a video clip consist of $T$ temporally aligned frames. The two input modalities are:
+\begin{itemize}
+  \item \textbf{Video frames} $F \in \R^{B \times T \times C \times H \times W}$ (batch $B$, RGB channels $C=3$),
+  \item \textbf{Log-mel spectrogram} $M \in \R^{B \times n_{\text{mel}} \times T_a}$, with $n_{\text{mel}} = 80$.
+
+\end{itemize}
+Two encoders map these to a common feature width $D$ (default $D = 256$):
+\[
+  V = f_{\text{vis}}(F) \in \R^{B \times T \times D}, \qquad
+  A = f_{\text{aud}}(M) \in \R^{B \times T \times D},
+\]
+where the audio encoder's output is resampled (linear interpolation) to length $T$ so that $V$ and $A$ share a time axis
+(\texttt{encoders.py}, \texttt{AudioEncoder.forward}, \texttt{F.interpolate}).
+
+The synchronization half-window is $\tau = 15$, so $2\tau+1 = 31$ candidate temporal shifts are considered,
+$s \in \{-\tau, \dots, \tau\}$. The Gaussian target spread is $\sigma = 1.5$, and the local attention window
+(segment size) is $\kappa = 15$.
+
+% ============================================================
+\section{Encoders}
+% ============================================================
+
+\subsection{Visual Encoder}
+A 3-D convolutional frontend (AV-HuBERT style) precedes a 2-D ResNet-18 trunk (\texttt{VisualEncoder}):
+\[
+  X_0 = \ReLU\big(\mathrm{BN}_{3D}(\mathrm{Conv3D}_{64}(F))\big), \qquad
+  X_1 = \mathrm{MaxPool3D}(X_0),
+\]
+with kernel $(\kappa, 7, 7)$, stride $(1,2,2)$, padding $(\lfloor \kappa/2 \rfloor, 3, 3)$ on the 3-D convolution — i.e.\ the
+temporal stride is $1$, so $T$ is preserved while the spatial resolution is halved. Each of the $T$ frames is then passed
+independently through ResNet-18's \texttt{layer1--layer4} and global average pooling,
+\[
+  h_t = \mathrm{AvgPool}\big(\mathrm{layer}_4(\mathrm{layer}_3(\mathrm{layer}_2(\mathrm{layer}_1(X_1[:,t]))))\big) \in \R^{512},
+  \qquad t = 1,\dots,T,
+\]
+and a final linear projection gives the per-frame visual feature
+\[
+  v_t = W_{\text{proj}}^{v} h_t + b^v \in \R^{D}, \qquad V = [v_1, \dots, v_T].
+\]
+
+\subsection{Audio Encoder}
+The log-mel spectrogram is passed through a 3-layer strided 2-D CNN, pooled over the mel-frequency axis, given
+sinusoidal positional encoding, and passed through a Transformer encoder (\texttt{AudioEncoder}):
+\[
+  Z = \mathrm{Conv}_{64\to128\to256}(M), \qquad
+  \bar{Z} = \frac{1}{H'}\sum_{\text{mel bins}} Z \in \R^{B\times 256 \times T'},
+\]
+\[
+  \mathrm{PE}(p, 2i) = \sin\!\Big(\frac{p}{10000^{2i/256}}\Big), \qquad
+  \mathrm{PE}(p, 2i+1) = \cos\!\Big(\frac{p}{10000^{2i/256}}\Big),
+\]
+\[
+  \tilde{Z} = \bar{Z}^\top + \mathrm{PE}_{1:T'}, \qquad
+  A' = \mathrm{TransformerEncoder}(\tilde{Z}) \in \R^{B\times T' \times 256},
+\]
+\[
+  A = \mathrm{Interp}_{\text{linear}}\big(W_{\text{proj}}^{a} A'^\top,\, T\big)^\top \in \R^{B\times T \times D}.
+\]
+The final interpolation resamples the audio feature sequence to the same length $T$ as the video sequence.
+
+% ============================================================
+\section{Stage 1: Synchronization Pretraining}
+% ============================================================
+
+Stage 1 (\texttt{pretrain.py}, real videos only) learns three synchronization objectives: visual-visual (VV),
+audio-audio (AA), and visual-audio (VA). Each uses the same \texttt{SynchronizationModel} architecture
+(\texttt{sync\_model.py}) applied to a different pair of (possibly identical) modalities.
+
+\subsection{Synchronization Score Model}
+
+For a primary sequence $P \in \R^{B\times T \times D}$ and a secondary sequence $S \in \R^{B\times T\times D}$, the model
+scores, for every candidate shift $s \in \{-\tau,\dots,\tau\}$, how well a shifted copy of $S$ aligns with $P$.
+
+\paragraph{Temporal shift.} The shifted secondary sequence $S^{(s)}$ is defined by zero-padding (\texttt{\_shift\_secondary}):
+\[
+  S^{(s)}_t =
+  \begin{cases}
+    S_{t+s}, & 1 \le t+s \le T, \\[2pt]
+    0, & \text{otherwise,}
+  \end{cases}
+  \qquad t = 1,\dots,T.
+\]
+
+\paragraph{Two architectural variants.}
+
+\emph{(a) Decoder variant.} A Transformer decoder with a $k$-band cross-attention mask restricts each query
+frame $i$ to attend only to key frames $j$ with $|i-j| \le k$, $k = \lfloor \kappa/2\rfloor$ (\texttt{DecoderSyncBlock}):
+\[
+  \mathrm{Mask}(i,j) = \begin{cases} 0, & |i-j|\le k \\ -\infty, & |i-j| > k\end{cases},
+  \qquad
+  O^{(s)} = \mathrm{TransformerDecoder}\big(P,\, S^{(s)};\, \mathrm{Mask}\big),
+\]
+\[
+  \phi(t,s) = \frac{O^{(s)}_t \cdot S^{(s)}_t}{\lVert O^{(s)}_t\rVert \, \lVert S^{(s)}_t\rVert + \epsilon}
+  \quad \text{(cosine similarity, } \epsilon = 10^{-8}\text{).}
+\]
+
+\emph{(b) Sparse-encoder variant (default).} A stack of $L=2$ window-local sparse-attention blocks
+(\texttt{SparseAttentionEncoder}) processes the concatenated pair. Writing $f=D$ for the per-modality width, for
+one block with input video/audio features $(P, S^{(s)})$:
+\[
+  \hat P = \LayerNorm(P), \qquad \hat S = \LayerNorm(S^{(s)}) \quad \text{(shared LayerNorm)},
+\]
+\[
+  X = \Concat(\hat P^\top, \hat S^\top) \in \R^{2f \times T} \quad \text{(residual base)},
+\]
+\[
+  Q_P = \mathrm{DWConv}_\kappa(\hat P^\top), \quad Q_S = \mathrm{DWConv}_\kappa(\hat S^\top)
+  \quad \text{(shared depthwise weights)},
+\]
+\[
+  V_P = \mathrm{DWConv}_\kappa'(\hat P^\top), \quad V_S = \mathrm{DWConv}_\kappa'(\hat S^\top)
+  \quad \text{(shared depthwise weights, independent of } Q\text{)},
+\]
+\[
+  Q = W_Q \,\Concat(Q_P, Q_S), \qquad U = W_V \,\Concat(V_P, V_S) \qquad \text{(pointwise convs, kernel 1)},
+\]
+\[
+  \mathrm{Attn} = Q \odot U \qquad \text{(elementwise product — no softmax/sigmoid gate)},
+\]
+\[
+  X' = X + \mathrm{Attn} \qquad \text{(residual 1)},
+\]
+\[
+  R = \mathrm{Conv}_{1\times1}\Big(\ReLU\big(\mathrm{Conv}_{1\times 1}(\GroupNorm_8(X'))\big)\Big) \qquad
+  \text{(channel } 2f \to 4f \to 2f \text{)},
+\]
+\[
+  X'' = X' + R \qquad \text{(residual 2)}.
+\]
+Stacking $L$ such blocks (re-splitting $X''$ back into $\hat P, \hat S$ halves of width $f$ between blocks) yields the
+fused representation $X^{(s)} = X^{(L)} \in \R^{B\times T\times 2f}$, and the scalar score is produced by a
+3-layer MLP with no intermediate activation (\texttt{score} head):
+\[
+  \phi(t,s) = W_3\big(W_2( W_1 X^{(s)}_t)\big), \qquad
+  W_1: 2f\!\to\!256,\ W_2: 256\!\to\!64,\ W_3: 64\!\to\!1.
+\]
+
+\paragraph{Synchronization distribution.} For both variants, stacking $\phi(t,\cdot)$ over all $2\tau+1$ shifts and
+applying a softmax along the shift axis gives the predicted alignment probability at each frame $t$:
+\[
+  \Gamma(t,s) \;=\; \softmax_s\big(\phi(t,s)\big) \;=\;
+  \frac{\exp(\phi(t,s))}{\displaystyle\sum_{s'=-\tau}^{\tau} \exp(\phi(t,s'))}, \qquad \Gamma \in \R^{B\times T \times (2\tau+1)}.
+\]
+This is computed once per pair, giving $\Gamma_{VV}, \Gamma_{AA}, \Gamma_{VA}$ for the three synchronization heads
+(\texttt{vv\_sync}, \texttt{aa\_sync}, \texttt{va\_sync} in \texttt{PretrainModel.forward}).
+
+\subsection{Gaussian Synchronization Targets}
+
+Targets are built from a \emph{truncated} normal density evaluated only on the integer shift domain $\{-\tau,\dots,\tau\}$
+and renormalized to sum to 1 (\texttt{gaussian\_targets.py}, \texttt{truncated\_normal\_target}):
+\[
+  \psi(s;\mu,\sigma) = \exp\!\left(-\frac{(s-\mu)^2}{2\sigma^2}\right)\!\cdot\!\mathbb{1}[-\tau \le s \le \tau],
+  \qquad
+  \Psi(s;\mu,\sigma) = \frac{\psi(s;\mu,\sigma)}{\displaystyle\sum_{s'=-\tau}^{\tau}\psi(s';\mu,\sigma)}.
+\]
+
+\paragraph{Cross-modal (VA) target.} Peaks at zero shift (audio and video are expected to be aligned):
+\[
+  G_{VA}(s) = \Psi(s;\, 0,\, \sigma).
+\]
+
+\paragraph{Intra-modal (VV / AA) target.} The literal paper reading (Eq.\ 3) takes an \emph{unnormalized} max of two
+truncated normals centered at $\mp 1$:
+\[
+  \tilde G_{\text{intra}}(s) = \max\big(\psi(s;-1,\sigma),\ \psi(s;+1,\sigma)\big),
+\]
+which sums to $\approx 2$ (not $1$) over the shift domain and is therefore never exactly matchable by a softmax output
+$\Gamma$ (which sums to $1$ by construction) — an irreducible MSE floor. This codebase implements that literal
+version (\texttt{intra\_modal\_target}) but does \emph{not} use it by default.
+
+\smallskip
+\noindent\textbf{Deviation from the paper, matching the authors' reference code.} The default target
+(\texttt{intra\_modal\_target\_renormalized}, used because \texttt{intra\_target\_renormalize=True}) renormalizes
+this max to sum to $1$, matching the authors' released implementation (\texttt{sync\_kl\_loss} in
+\texttt{model/pretrain\_model.py}) exactly rather than the paper prose:
+\[
+  G_{\text{intra}}(s) = \frac{\tilde G_{\text{intra}}(s)}{\displaystyle\sum_{s'=-\tau}^{\tau} \tilde G_{\text{intra}}(s')}.
+\]
+This is used for both $G_{VV}$ and $G_{AA}$ (they share the same target shape; only the input pair differs).
+
+\subsection{Synchronization Loss}
+
+Each synchronization head is trained with a mean-squared error between its predicted distribution and the
+corresponding fixed target, averaged over frames, batch, and shifts (\texttt{sync\_mse\_loss}):
+\[
+  \mathcal{L}_{XY} \;=\; \frac{1}{B\,T\,(2\tau+1)} \sum_{b=1}^{B}\sum_{t=1}^{T}\sum_{s=-\tau}^{\tau}
+  \Big(\Gamma_{XY}(b,t,s) - G_{XY}(s)\Big)^2, \qquad XY \in \{VV, AA, VA\}.
+\]
+The total Stage-1 objective is the unweighted sum of the three (\texttt{PretrainModel.compute\_loss}):
+\[
+  \boxed{\ \mathcal{L}_{\text{sync}} \;=\; \mathcal{L}_{VV} + \mathcal{L}_{AA} + \mathcal{L}_{VA}\ }
+\]
+with $G_{VV} = G_{AA} = G_{\text{intra}}$ and $G_{VA}$ as defined above. Note the target is a fixed vector
+broadcast over $(b,t)$, not batch- or frame-dependent.
+
+% ============================================================
+\section{Stage 2: Deepfake Classification}
+% ============================================================
+
+Stage 1's encoders and synchronization modules are frozen. For a clip, Stage 2 uses three feature streams
+(\texttt{PretrainModel.infer\_stage2\_features}): the raw visual features $V$, the raw audio features $A$, and the
+zero-shift cross-modal fused features
+\[
+  Z^{(0)} = X^{(0)}_{VA} \in \R^{B\times T \times 2D}
+\]
+(the sparse-encoder VA output evaluated at shift $s=0$ only — no search over shifts at inference time, since the
+input video is assumed temporally coherent as recorded).
+
+\subsection{Feature Projection}
+Three independent linear layers project all streams to the common width $D$ (\texttt{DeepfakeClassifier}):
+\[
+  \mathrm{av} = W_{av} Z^{(0)} + b_{av} \ \ (2D\!\to\!D), \qquad
+  v = W_v V + b_v, \qquad
+  a = W_a A + b_a \quad (D\!\to\!D).
+\]
+
+\subsection{Alternating Cross-Attention Fusion}
+For $K=3$ levels ($\ell = 1,\dots,K$), the running representation $O_0 = \mathrm{av}$ is refined by alternating
+cross-attention with $v$ then with $a$, each a standard (post-norm) Transformer decoder layer with $4$ heads
+(\texttt{AlternatingCrossAttention}):
+\[
+  O_\ell' = \mathrm{TransformerDecoder}_{v}^{(\ell)}(O_{\ell-1},\, v), \qquad
+  O_\ell = \mathrm{TransformerDecoder}_{a}^{(\ell)}(O_\ell',\, a),
+\]
+\[
+  r_\ell = W_\ell^{\text{read}} O_\ell + b_\ell^{\text{read}} \in \R^{B\times T\times D_r} \qquad (D_r = 256\text{ by default}),
+\]
+where $r_\ell$ is a bare linear ``readout'' with no activation, collected across levels:
+\[
+  R = \Concat_\ell(r_1, r_2, r_3) \in \R^{B\times T \times 3D_r}.
+\]
+
+\subsection{Classification Head}
+$R$ is permuted to $(B, 3D_r, T)$ and passed through a \emph{time-axis} linear layer (mixing across frames,
+per channel), then four stride-2 1-D convolutions that downsample $T$ by $16\times$, followed by two linear layers
+to a single logit (\texttt{ClassificationHead}):
+\[
+  R_1 = W_{\text{time}} R^\top + b_{\text{time}} \in \R^{B\times 3D_r \times T} \qquad (\text{Linear}(T,T)\text{ on the time axis}),
+\]
+\[
+  R_{i+1} = \ReLU\big(\mathrm{Conv1D}_{\text{stride }2}(R_i)\big), \qquad i = 1,2,3,4,
+\]
+\[
+  T_{\text{out}} = \left\lceil \frac{T}{16} \right\rceil, \qquad
+  \mathrm{flat} = \mathrm{Flatten}(R_5) \in \R^{B \times \left(\frac{D_r}{4}\cdot T_{\text{out}}\right)},
+\]
+\[
+  z = W_2\Big(\ReLU\big(W_1\,\mathrm{flat} + b_1\big)\Big) + b_2 \in \R^{B} \qquad (\text{final logit}).
+\]
+
+\subsection{Classification Probability and Loss}
+The logit is converted to a fake-probability by the logistic sigmoid,
+\[
+  p = \sigmoid(z) = \frac{1}{1+e^{-z}}, \qquad p \in (0,1),
+\]
+and trained with binary cross-entropy against ground-truth label $y \in \{0,1\}$ ($y=1$ for fake):
+\[
+  \boxed{\ \mathcal{L}_{\text{BCE}} = -\big[y\log p + (1-y)\log(1-p)\big]\ }
+\]
+implemented numerically as \texttt{BCEWithLogitsLoss} directly on the logit $z$ (equivalent up to floating-point
+stability):
+\[
+  \mathcal{L}_{\text{BCE}}(z, y) = \max(z,0) - z\,y + \log\!\big(1+e^{-|z|}\big).
+\]
+At inference, the predicted label is $\hat y = \mathbb{1}[p \ge 0.5]$.
+
+% ============================================================
+\section{Evaluation Metrics}
+% ============================================================
+
+Given predicted scores $\{p_i\}$ and labels $\{y_i\}$ over a split (\texttt{evaluate.py}, via \texttt{scikit-learn}):
+
+\paragraph{ROC-AUC.} The probability that a randomly chosen positive (fake) example is ranked above a randomly chosen
+negative (real) example:
+\[
+  \mathrm{AUC} = \Pr\big(p_{i^+} > p_{j^-}\big), \qquad i^+ \in \{y=1\},\ j^- \in \{y=0\}.
+\]
+
+\paragraph{Average Precision (AP).} The area under the precision--recall curve, computed as a weighted sum over
+sorted-score operating points $n$:
+\[
+  \mathrm{AP} = \sum_n \big(R_n - R_{n-1}\big)\, P_n,
+\]
+where $P_n, R_n$ are precision and recall at the $n$-th threshold.
+
+% ============================================================
+\section{Summary of Free Parameters}
+% ============================================================
+
+\begin{center}
+\begin{tabular}{@{}llc@{}}
+\toprule
+Symbol & Meaning & Default value \\
+\midrule
+$D$ & Shared feature width & $256$ \\
+$\tau$ & Synchronization half-window (max shift) & $15$ \\
+$2\tau+1$ & Number of candidate shifts & $31$ \\
+$\sigma$ & Gaussian target spread & $1.5$ \\
+$\kappa$ & Local attention / segment kernel size & $15$ \\
+$L$ & Sparse-encoder synchronization layers & $2$ \\
+$K$ & Cross-attention fusion levels (Stage 2) & $3$ \\
+$n_{\text{mel}}$ & Mel-spectrogram bins & $80$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\end{document}

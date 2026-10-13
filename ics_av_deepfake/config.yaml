@@ -62,6 +62,9 @@ train_classify:
   weight_decay: 1.0e-4
   num_workers: 0
   freeze_pretrain: true
+  # LipSyncTimit train split has 6,390 Fake vs 426 Real videos (~15:1 ratio).
+  # pos_weight balances BCE loss so minority real videos receive equal total gradient.
+  pos_weight: 15.0
 
 eval:
   # Cross-manipulation splits on LipSyncTimit fake categories

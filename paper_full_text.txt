@@ -1,0 +1,999 @@
+=== PAGE 1 ===
+Intra-modal and Cross-modal Synchronization for Audio-visual Deepfake
+Detection and Temporal Localization
+Ashutosh Anshul, Shreyas Gopal, Deepu Rajan, and Eng Siong Chng
+College of Computing and Data Science, Nanyang Technological University, Singapore
+{ashutosh007, shreyas011}@e.ntu.edu.sg, {asdrajan, aseschng}@ntu.edu.sg
+Abstract
+Recent deepfake detection algorithms focus solely on
+uni-modal or cross-modal inconsistencies. While the for-
+mer disregards audio-visual correspondence entirely ren-
+dering them less effective against multimodal attacks, the
+latter overlooks inconsistencies in a particular modality.
+Moreover, many models are single-stage supervised frame-
+works, effective on speciﬁc training data but less general-
+izable to new manipulations. To address these gaps, we
+propose a two-stage multimodal framework that ﬁrst learns
+intra-modal and cross-modal temporal synchronization on
+real videos, capturing audio-visual correspondences cru-
+cial for deepfake detection and localization. We introduce
+a Gaussian-targeted loss in our pretraining model to focus
+on learning relative synchronization patterns across multi-
+modal pairs. Using pretrained features, our approach not
+only enables classiﬁcation on fully manipulated videos but
+also supports a localization module for partial deepfakes
+with only speciﬁc segments spoofed. Moreover, the pretrain-
+ing stage does not require ﬁne-tuning, thus reducing com-
+plexity. Our model, tested on various benchmark datasets,
+demonstrates strong generalization and precise temporal
+localization.1
+1. Introduction
+Advancements in generative modeling have led to the cre-
+ation of highly realistic images, videos, and audio. While
+such generated content has applications in ﬁelds like en-
+tertainment and education, they are more often used mali-
+ciously to commit fraud and spread misinformation. Deep-
+fake detection models are being developed, especially those
+that can generalize over unseen manipulations and diverse
+data distributions. While many of these deepfake detec-
+tors focus on a single modality such as image, video, or
+audio [23, 24, 43], multimodal approaches that detect ma-
+1Code - https://github.com/AshutoshAnshul/ics-av-
+deepfake
+nipulations of either or both audio and visual content are
+gaining traction [19, 28, 40]. It is also possible that only a
+speciﬁc section or non-contiguous parts of a video or audio
+are manipulated [7–9, 14]. In this case, the task requires
+precise localization of the manipulations as opposed to a
+simple detection, which is a binary classiﬁcation problem.
+In this work, we present a multimodal approach for deep-
+fake detection and temporal localization. Previous works
+on learning joint audio-visual cues for multimodal deep-
+fake detection use early or intermediate fusion [2, 53, 59] or
+late fusion [29, 47, 60] of audio and visual features. Some
+studies have incorporated contrastive loss to enhance the
+learning of audio-visual correspondence, highlighting dif-
+ferences between real audio-video pairs and deepfakes [37,
+53]. Most of these models are single-stage supervised mod-
+els trained directly on a speciﬁc deepfake dataset such as
+Fake A VCeleb [28]. While such models achieve promis-
+ing performance, [40] asserts that a single-stage supervised
+training may limit the model’s ability to explore audio-
+visual consistencies thoroughly and could lead to the learn-
+ing of features that are too speciﬁc to the training dataset,
+impairing generalization to unseen manipulations and data
+distributions. On the other hand, the cross-generalization
+performance of some recent works [19, 24, 40] suggest
+that pretraining the model on real samples using multi-
+modal learning may enhance the identiﬁcation of intuitive
+audio-visual inconsistencies, which can then be leveraged
+for more effective deepfake detection.
+In this work, we propose a two-stage training framework
+that ﬁrst learns intra-modal and cross-modal temporal syn-
+chronization in real videos and then uses the inferred fea-
+tures from the pretraining stage for deepfake classiﬁcation
+or localization. Intra-modal temporal synchronization of a
+segment in a video or audio refers to the continuity of vi-
+sual or audio frames, which should be highest with that
+of its previous or the next segment. Cross-modal tempo-
+ral synchronization aims to predict how likely a segment
+of video aligns temporally with an audio segment. While
+the classiﬁcation and localization models are two different
+architectures, they both use features learned by the same
+13826
+2025 IEEE/CVF International Conference on Computer Vision (ICCV)
+2380-7504/25/$31.00 ©2025 IEEE
+DOI 10.1109/ICCV51701.2025.01283
+2025 IEEE/CVF International Conference on Computer Vision (ICCV) | 979-8-3315-8775-8/25/$31.00 ©2025 IEEE | DOI: 10.1109/ICCV51701.2025.01283
+Authorized licensed use limited to: INDIAN INSTITUTE OF TECHNOLOGY DELHI. Downloaded on August 20,2026 at 14:43:03 UTC from IEEE Xplore.  Restrictions apply. 
+
+=== PAGE 2 ===
+pretraining model. Inspired by Feng et al. [19], our pre-
+training model learns temporal synchronization and does
+not require any ﬁne-tuning in the second stage. However,
+different from [19], we propose to use three synchroniza-
+tion models - two focused on intra-modal synchronization
+and one on cross-modal synchronization. This enables the
+model to jointly learn intra-modal and cross-modal consis-
+tencies during classiﬁcation and localization. Additionally,
+we propose two variants of an attention model that can pre-
+dict frame-level synchronization. The variants adopt local
+attention and are also focused on reducing model complex-
+ity by replacing self-attention with convolution-based atten-
+tion. Finally, the pretraining model computes its loss with
+the proposed Gaussian targets aimed at learning the rela-
+tive synchronization between multiple audio-video, video-
+video, or audio-audio segment pairs (discussed in Sec. 3.1).
+We evaluate our approach against existing methods
+across multiple datasets and various settings. Our model’s
+performance is comparable to state-of-the-art approaches. It
+is also able to generalize across unseen manipulations and
+different deepfake datasets. It leverages temporal continu-
+ity and synchronization during pretraining to capture both
+intra-modal and cross-modal consistencies, enabling the de-
+tection of inconsistencies within and between modalities for
+deepfake classiﬁcation and temporal localization tasks. In
+summary:
+• We propose a synchronization-based pretraining model
+that learns intra-modal and cross-modal temporal corre-
+spondence in real videos. Our pretraining model does not
+require any task-speciﬁc ﬁnetuning and its inference can
+be used for deepfake detection and temporal localization.
+• We propose two attention models in the synchronization
+framework: (i) decoder variant and (ii) sparse encoder
+variant, and show that the latter achieves comparable per-
+formance with faster training.
+• We design Gaussian targets to compute loss for the pre-
+training model to effectively learn the relative synchro-
+nization between intra-modal or cross-modal segment
+pairs. Ablation studies show that the proposed targets
+help the model achieve better performance compared to
+InfoNCE loss [39].
+• Our overall two-stage model can achieve comparable per-
+formance on deepfake detection datasets. It can also
+generalize over unseen manipulations and diverse dataset
+distribution. We also show that the features inferred by
+the synchronization model can also be utilized to localize
+partial deepfakes.
+2. Related Works
+2.1. Deepfake Detection
+Visual only approaches: Numerous approaches have
+aimed at detecting facial manipulations. Some methods
+aim to identify artifacts in texture [35, 57], frequency do-
+main [22, 26, 36], and blending [32]. Other approaches
+look at temporal [13, 20, 58] and spatiotemporal inconsis-
+tencies [41, 49, 55]. [43] trains XceptionNet, a convolution-
+based network, setting up a benchmark for their proposed
+dataset FaceForensics++. LipForensics [23] proposes a
+generalizable deepfake detection algorithm that identiﬁes
+lip movement irregularities in deepfakes. Zheng et al. pro-
+pose FTCN [58], a two-stage end-to-end network compris-
+ing a convolution network followed by a transformer to
+explore facial temporal coherence. Although RealForen-
+sics [24] uses audio-visual pretraining, its classiﬁcation
+stage discards the audio and only predicts visual deepfakes.
+Several other visual methods also focus on other inconsis-
+tencies, such as semantics [51, 52], identity [16, 25], and
+noise patterns [11, 48]. However, uni-modal approaches are
+less effective against deepfakes, which consist of visual and
+audio manipulations.
+Audio-visual approaches: End-to-end supervised train-
+ing on deepfake labels, such as [14], uses contrastive loss to
+model dissimilarities between the audio and visual modali-
+ties for deepfake detection. [60] proposes modality-speciﬁc
+and cross-modality regularization in an A V-Hubert [44]
+to address inconsistencies in multimodal representations
+caused by modality-speciﬁc manipulations in deepfakes.
+A V-DFD [59] proposes a two-plus-one stream model that
+uses cross-attention along a temporal dimension between
+audio and visual modality to exploit cross-modal intrinsic
+synchronization. However, single-stage supervised train-
+ing may not fully leverage audio-visual alignment, limiting
+its effectiveness on unseen deepfakes. To address this, re-
+cent studies demonstrate the advantages of multimodal self-
+supervised pretraining for deepfake detection. [12] pretrains
+their proposed VFD model using contrastive loss for ex-
+ploiting voice-face matching and ﬁnetune it for deepfake
+classiﬁcation. A V AD [19] uses a synchronization model
+proposed in [10] for pretraining on audio-visual tempo-
+ral synchronization. They then use the inferred features
+to train an anomaly detection model for a fully unsuper-
+vised multimodal deepfake detection. Oorloffet al. propose
+A VFF [40], which pretrains a Masked Autoencoder (MAE)
+framework inspired by CA V-MAE [21] for joint audio-
+visual representation learning, which is further ﬁne-tuned
+for multimodal deepfake classiﬁcation. A V AD [19] and
+A VFF [40] focus solely on cross-modal correspondence,
+potentially overlooking uni-modal inconsistencies, which
+may limit their performance against deepfakes where audio-
+visual alignment remains intact. Furthermore, A VFF [40]
+requires ﬁne-tuning of its pretrained model for deepfake
+classiﬁcation. In contrast, our approach captures both intra-
+modal and cross-modal consistencies in pretraining and re-
+quires no ﬁne-tuning in the classiﬁcation stage.
+13827
+Authorized licensed use limited to: INDIAN INSTITUTE OF TECHNOLOGY DELHI. Downloaded on August 20,2026 at 14:43:03 UTC from IEEE Xplore.  Restrictions apply. 
+
+=== PAGE 3 ===
+2.2. Temporal Deepfake Localization
+The task of temporal deepfake localization can be consid-
+ered a special case of temporal action detection where there
+is only one action (i.e. deepfake segments). One of the ap-
+proaches is boundary prediction, which uses boundary con-
+ﬁdence to predict temporal segments directly [33, 34, 46].
+BMN [34] and BSN++ [46] create a 2D boundary-matching
+conﬁdence map representing the start and duration of each
+candidate proposal along with its conﬁdence score. Action-
+Former [54] performs boundary regression at different tem-
+poral resolutions by modeling multi-level, hierarchical fea-
+tures in the temporal dimension. Tridet [45] improves upon
+ActionFormer using their proposed SGP block to replace
+the regular transformer block in ActionFormer.
+Speciﬁc to audio-visual deepfake temporal localiza-
+tion, BA-TFD [7] adopts BMN [34] to predict boundary-
+matching conﬁdence maps for each modality separately and
+fuse them for ﬁnal proposal generation. Their later work,
+BA-TFD+ [9], utilizes the same architecture as BA-TFD but
+replaces the boundary map prediction module from BMN to
+BSN++ [46]. The ﬁrst multimodal deepfake temporal local-
+ization dataset, LA V-DF, is proposed in [9, 14], followed by
+A V-Deepfake1M [8]. UMMAFormer [56] proposes a Paral-
+lel Cross-Attention Feature Pyramid Network (PCA-FPN),
+inspired by the multi-level processing of ActionFormer, for
+deepfake temporal localization. They evaluate their model
+on the LA V-DF dataset and their own proposed Temporal
+Video Inpainting Localization (TVIL) dataset.
+3. Proposed Method
+The proposed model consists of two stages: (i) intra-modal
+and cross-modal synchronization pretraining and (ii) deep-
+fake classiﬁcation and localization. The ﬁrst stage uses only
+real videos to learn intra-modal and audio-visual correspon-
+dence through self-supervised learning. Three synchroniza-
+tion models learn the temporal synchronization within and
+across the two modalities, each guided by MSE loss with
+Gaussian targets (see Fig. 1a). Each synchronization model
+accepts two uni-modal embeddings, termed primary and
+secondary. The secondary embeddings are shifted tempo-
+rally by various intervals. An attention model predicts the
+frame-level temporal alignment of the primary embedding
+with the shifted secondary embedding (see Fig. 1b). The
+second stage utilizes the features produced by the pretrained
+synchronization models to detect and temporally localize
+deepfake videos. It does not require ﬁne-tuning of the syn-
+chronization models from the ﬁrst stage.
+3.1. Synchronization pretraining
+This stage focuses on learning the temporal correspondence
+of visual, audio, and audio-visual elements present in real
+videos, which can then be applied in the classiﬁcation stage
+to differentiate between real videos and deepfakes. Inspired
+by Feng et al. [19], our model adopts synchronization for
+both individual modalities and cross-modality. While [19]
+showed that audio-visual synchronization can aid in detect-
+ing multimodal deepfakes, they noted that their model is
+not well suited for deepfakes that maintain consistency be-
+tween the audio and facial movement. Hence, we train three
+synchronization models in the pretraining stage that capture
+within-modal and cross-modal temporal consistency. Addi-
+tionally, to capture local temporal correspondence, [10, 19]
+requires looping through each frame and processing(2τ+1)
+audio-visual segment combinations through a synchroniza-
+tion model, where theith visual segment is paired withjth
+audio segment (j ranges from−τ to +τ). This may lead to
+an inefﬁcient setup. We address this with two variants: (i) a
+decoder with a local attention mask, and (ii) a sparse atten-
+tion encoder, which predicts synchronization for all frames
+simultaneously, effectively reducing the process to 2τ + 1
+loops. Lastly, [19] uses InfoNCE loss [39], which maxi-
+mizes the synchronization of true audio-visual pairs, thus
+overlooking synchronization scores for the other 2τ pairs.
+We use MSE loss with Gaussian targets that allow us to con-
+sider the relative synchronization score of all 2τ + 1 pairs.
+Fig. 1 shows the overall pipeline of our pretraining model.
+Visual and Audio Encoding: The input video is repre-
+sented by individual frames,xv∈RTv×C×H×W and audio
+by log-mel spectrogram, xa ∈ RTa×B, where Tv, C, H,
+and W are the number of video frames, channels, height,
+and width respectively, and, B and Ta denote the number
+of audio frames and mel-bins respectively. The visual and
+audio components are then passed through their respective
+encoders that generate corresponding unimodal features a
+andb∈RTv×f , wheref is the feature dimension.
+Synchronization model: We develop an attention-based
+model, M, that takes in two encodings of shape Tv×f,
+termed primaryP and secondaryS (see Fig. 1b and Fig. 2),
+and estimates a frame-level score that indicates the tempo-
+ral consistency between a segment around the ith frame of
+P and the corresponding segment around the ith frame of
+S. To force the modelM to look only at a speciﬁc segment,
+we implement two variants as shown in Fig. 2. The decoder
+variant simply implements a local attention mask over a se-
+ries of cross-attention blocks, and the sparse encoder vari-
+ant aims to reduce computational complexity encountered
+in traditional self and cross-attention by replacing it with
+window-level attention.
+The decoder variant in Fig. 2a adopts a simple trans-
+former decoder that takes in the primary encoding P as
+query and the shifted secondary encoding S as key and
+value. It uses a k-band matrix (with every non-zero entry
+equal to 1), as an attention mask, wherek is half the size of
+the segment. The frame-level similarity uses cosine similar-
+ity between each frame of the decoder output and the shifted
+13828
+Authorized licensed use limited to: INDIAN INSTITUTE OF TECHNOLOGY DELHI. Downloaded on August 20,2026 at 14:43:03 UTC from IEEE Xplore.  Restrictions apply. 
+
+=== PAGE 4 ===
+(a) Pretraining Model
+ (b) Synchronization Model
+Figure 1. Synchronization pretraining: (a) We extract video and audio encoding from the input and compute synchronization scores
+within individual modalities and across modalities. During training, we compute MSE loss with Gaussian targets. (b) The individual
+synchronization model uses an attention model to compute the temporal alignment between different segment pairs from the primary and
+secondary input. Here, τ = 15. The scores of the individual pairs are concatenated to create the output feature vector.
+(a) Decoder Variant
+(b) Sparse Encoder Variant
+Figure 2. Attention Model Variants: (a) The Decoder variant uses cross attention between the primary and secondary input followed
+by computing frame-level similarity. (b) The Sparse Encoder variant concatenates the primary and secondary input to be fed to a sparse
+attention block that replaces traditional self-attention with window-level attention.
+secondary encodingS.
+The sparse encoder variant in Fig. 2b concatenates the
+inputP andS and passes it through a block of sparse self-
+attention layers. The dense pair-wise calculation in self
+and cross-attention incurs a high computation complexity.
+Since our setup requires attending to only a small segment
+around every frame, we propose to use sparse window-
+level attention using convolution layers. Inspired by Shi et
+al. [45], we replace the regular self-attention layers in the
+transformer encoder with window-level convolution atten-
+tion. TheConvw in Fig. 2b denotes depthwise followed by
+pointwise convolution of kernel sizew, which is selected as
+the size of the segment. The two Convws share the same
+depthwise but independent pointwise convolutions. Fol-
+lowing [45], the successive Layer Norm [3] is replaced by
+Group Norm [50]. The output of the sparse self-attention
+is then passed through a series of feed-forward networks to
+predict a scalar value for each frame.
+As illustrated in Fig. 1b, after concatenating the output of
+M for every possible shift in [−τ, +τ], we obtain a feature
+matrix ΦPS ∈ RTv×(2τ +1), corresponding to primary en-
+codingP and secondary encoding S, whose element (i,j )
+indicates the temporal correspondence between the segment
+aroundith frame ofP and that of S, temporally shifted by
+an offset j. The ﬁnal synchronization scores ΓPS are ob-
+tained by passing ΦPS through a softmax layer along the
+shift dimension, as
+Γ(i,j)
+PS = exp(Φ(i,j)
+PS )
+∑i+τ
+k=i−τexp(Φ(i,k)
+PS )
+. (1)
+We use three synchronization models as shown in
+Fig. 1a. The VV synchronization model is trained on vi-
+sual encoding as both the primary and secondary encoding
+while AA trains on audio as primary and secondary encod-
+ing. V A takes visual encoding as the primary input and au-
+dio encoding as the secondary one. Three corresponding
+synchronization scores are obtained.
+Loss Functions: We design two frame-level targets to
+compute our synchronization loss - one for cross-modal
+synchronization and the other for intra-modal.Γi
+VA denotes
+the audio-visual synchronization scores for segmenti where
+the audio encoding is shifted by j∈ [−τ, +τ]. Since the
+score should be maximum whenj = 0 and should decrease
+13829
+Authorized licensed use limited to: INDIAN INSTITUTE OF TECHNOLOGY DELHI. Downloaded on August 20,2026 at 14:43:03 UTC from IEEE Xplore.  Restrictions apply. 
+
+=== PAGE 5 ===
+as we move j towards−τ or +τ, the cross-modal target
+is sampled from a 1-dimensional truncated normal distribu-
+tion with mean zero and an integer domain ranging from
+−τ to +τ, denoted by Ψ(0,σ,−τ, +τ;x) [5], where σ is
+the standard deviation and x are integers ranging from−τ
+to +τ. The cross-modal synchronization loss is computed
+as
+LVA =
+∑Tv
+i=1‖Γi
+VA− Ψ(0,σ,−τ, +τ;x)‖2
+2
+Tv× (2τ + 1) . (2)
+Similarly, for intra-modal consistency, the synchronization
+score of the primary encoding would be maximum with the
+secondary encoding shifted by -1 or +1. Thus, the target
+is generated using two 1-dimensional truncated normal dis-
+tributions, one with mean -1 and the other with +1, and an
+integer domain ranging from−τ to +τ, denoted by Eq. (3),
+whereσ is the standard deviation andx are integers ranging
+from−τ to +τ.
+Tintra =max(Ψ(−1,σ,−τ, +τ;x), Ψ(+1,σ,−τ, +τ;x)).
+(3)
+The intra-modal synchronization loss is computed as
+LVV =
+∑Tv
+i=1‖Γi
+VV −Tintra‖2
+2
+Tv× (2τ + 1) , (4)
+with a similar expression for audio-audio synchronization
+LAA. The ﬁnal pretraining loss is computed as
+Lpretraining =LVA +LVV +LAA. (5)
+3.2. Deepfake Classiﬁcation
+Fig. 3 illustrates the classiﬁcation pipeline consisting of
+video and audio encoders and the cross-modal attention
+model from the pretraining stage for inference. The in-
+ference from the cross-modal attention model denoted by
+z(0)∈ RTv×f is enriched with the visual and audio em-
+bedding each of shape Tv×f, generated through L levels
+of attention, each including two transformer decoders. Each
+level involves cross-attention between the feature output of
+the previous levelz(l−1) and visual encoding, followed by
+another cross-attention with audio encoding. At every level
+l, the outputz(l) is passed through a feed-forward network
+to generate features x(l)∈ RTv×f , which are ﬁnally con-
+catenated along the feature dimension and permuted. The
+resultant featurex∈RLf×Tv is sent through the classiﬁca-
+tion head for prediction. The classiﬁcation head comprises
+a linear layer, followed by four blocks of 1-d convolutions,
+each of output channels [ 2×f, f, f/2, f/4] in the same
+order, and ReLU activations, ﬂatten function, and 2 linear
+layers of output dimension 128 and 1 respectively. We use
+the output from the ﬁnal linear layer as our logit and ﬁt it
+onto the actual labels using binary cross-entropy loss.
+We study the impact of features from AA and VV at-
+tention models compared to unimodal embeddings in the
+experiments (Sec. 4.3) and supplementary material.
+Figure 3. Classiﬁcation: We infer visual, audio, and cross-modal
+features from the pretraining model and fuse the features through
+alternating cross-attention layers. The output after every two atten-
+tion layers is projected and concatenated for ﬁnal classiﬁcation.
+3.3. Deepfake Temporal Localization
+Fig. 4 shows the pipeline for temporal localization, which
+is similar to the classiﬁcation pipeline up to the integra-
+tion of cross-modal and uni-modal features. The subse-
+quent portion of the pipeline is inspired by BA-TFD+ [9].
+The cross-modal feature vector is passed on to a frame-level
+prediction layer whose output is then appended to the fea-
+ture and passed through a boundary module. The bound-
+ary module predicts position-aware( C (av)(p)), channel-
+aware(C (av)(c)), and position-channel-aware ( C (av)(pc))
+conﬁdence maps, each of shape D× T , where D is the
+maximum duration and T is the number of frames, and
+whose element (i,j ) denote the conﬁdence score that a seg-
+ment ranging from framej to (i +j) is deepfake. The val-
+uesC (av)(p)
+ij ,C (av)(c)
+ij andC (av)(pc)
+ij denotes the conﬁdence
+score that a segment ranging from framej to (i +j) is fake.
+Similarly, 3 boundary maps are also generated for each
+uni-modal audio and visual component. All the boundary
+maps are fused (independently for position-aware, channel-
+aware, and position and channel-aware) to generate the ﬁ-
+nal boundary map, whose mean value is used for classiﬁca-
+tion. During training, we use the binary cross-entropy loss
+at every frame-level prediction and the boundary-matching
+loss [9] for every boundary map predicted by the boundary
+module and fusion module.
+4. Experiments
+To keep the encoder models simple and light-weight, we
+used A V-HuBERT’s [44] modiﬁed ResNet-18 visual en-
+13830
+Authorized licensed use limited to: INDIAN INSTITUTE OF TECHNOLOGY DELHI. Downloaded on August 20,2026 at 14:43:03 UTC from IEEE Xplore.  Restrictions apply. 
+
+=== PAGE 6 ===
+Figure 4. Localization: We infer visual, audio, and cross-modal features from the pretraining model and fuse the features through
+alternating cross-attention layers. The visual and audio features are passed through a set of self-attention layers, followed by boundary
+conﬁdence map prediction, boundary map fusion, and non-maximum suppression for ﬁnal proposal generation. The boundary modules
+and fusion modules are adopted from BA-TFD+ [9].
+coder and ViT [18] as the audio encoder. τ was chosen to
+be 15 following Feng et al. [19], who determined this value
+through ablation on temporal shift. The segment size was
+set to 15 to ensure some overlap between the primary and
+shifted secondary embeddings. A shorter segment would
+result in no shared information when the temporal shift ex-
+ceeds the segment size. The variance for the gaussian target
+was selected to be 1.5. More details on implementation are
+provided in the supplementary material.
+4.1. Datasets
+VoxCeleb2 [15] and LRS2 [1] were utilized for pretrain-
+ing the synchronization model. The classiﬁcation network
+was trained on FakeA VCeleb [28]. Additionally, to balance
+the dataset, samples from the VoxCeleb2 were used to aug-
+ment the real video samples while training the classiﬁcation
+model. The classiﬁcation was also evaluated on a subset
+of the KoDF [31] and DFDC [17] to evaluate cross-dataset
+generalization. Finally, to train and evaluate the localization
+module, we utilized the recently proposedLavDF [7, 9]and
+A VDF1M [8]dataset. We discuss each of the datasets and
+results on DFDC and A VDF1Min the supplementary.
+4.2. Evaluation
+Following [19, 53] we evaluate our classiﬁcation model
+against existing audio-visual and visual-only approaches
+under (i) cross-manipulation, and (ii) cross-dataset general-
+ization. We use average precision (AP) and AUC for evalua-
+tion [23, 24, 28, 31]. Following [7, 9, 56] and in other tem-
+poral action localization approaches [45, 54], we evaluate
+our temporal deepfake localization through Average Preci-
+sion at multiple IoU thresholds of 0.5, 0.75, and 0.95 [6].
+Cross-Manipulation Generalization: With the aim to
+generalize well over any manipulation technique unseen
+to the model while training, we adopt an evaluation strat-
+egy similar to [19, 40]. We split FaveA VCeleb data into
+the following categories: RVFA, FVFA-WL, FVFA-FS,
+and FVFA-GAN, depending on the method used to cre-
+ate the deepfakes. The description of each of these cat-
+egories is provided in the caption of Tab. 1. We evalu-
+ate using a leave-one-out strategy. Additionally, we dis-
+cuss the FVRA category in supplementary materials. In
+Tab. 1, ‘Ours (Decoder, V oxCeleb2)’ denotes the proposed
+model with the “Decoder" variant of the attention model
+and pretrained using the “V oxCeleb2" dataset. Similarly,
+‘Ours (Decoder, LRS2)’ denotes the “Decoder" variant
+pretrained with “LRS2", ‘Ours (Sparse Encoder, LRS2)’
+denotes the “Sparse Encoder" variant pretrained with the
+“LRS2" dataset, and ‘Ours (Sparse Encoder, V oxCeleb2)’
+denotes the “Sparse Encoder" variant pretrained with the
+“V oxCeleb2" dataset. The table shows that all four varia-
+tions of our model perform on par with or better than others,
+maintaining consistent results across all categories. While
+visual-only models achieve strong performance (over 90%)
+in the FVFA-FS and FVFA-WL categories, they are less re-
+liable in FVFA-GAN. RealForensics [24] performs consis-
+tently well across all categories but is limited against audio-
+visual deepfakes due to its visual-only focus. The state-
+of-the-art A VFF achieves near-perfect results in FVFA-FS
+and FVFA-GAN, but its classiﬁcation stage requires ﬁne-
+tuning of the pretrained model. Our model, by contrast,
+achieves comparable results without ﬁne-tuning, allowing it
+to adapt easily to tasks like deepfake temporal localization.
+Notably, the ‘Ours (Decoder, V oxCeleb2)’ variant outper-
+forms A VFF in the RVFA category, with a 5.3% AP and
+5.5% AUC improvement. Finally, while A V-DFD [59] ex-
+cels in the FVFA-WL category, its performance drops in
+FVFA-GAN and RVFA, likely due to its single-stage super-
+vised framework, which may limit its adaptability to differ-
+ent data distributions compared to our two-stage approach.
+Cross-Dataset Generalization: To evaluate our model’s
+efﬁcacy on a different data distribution, we evaluated our
+model on a subset of the KoDF dataset [31]. We followed
+13831
+Authorized licensed use limited to: INDIAN INSTITUTE OF TECHNOLOGY DELHI. Downloaded on August 20,2026 at 14:43:03 UTC from IEEE Xplore.  Restrictions apply. 
+
+=== PAGE 7 ===
+Method Modality RVFA FVFA-FS FVFA-GAN FVFA-WL A VG-FV
+AP AUC AP AUC AP AUC AP AUC AP AUC
+Xception [43] V - - 92.3 93.5 67.6 68.5 91.0 91.0 83.6 84.3
+LipForensics [23] V - - 99.9 99.9 61.5 68.1 98.6 98.7 86.7 88.9
+FTCN [58] V - - 100. 100. 77.4 78.3 95.6 96.5 91.0 91.6
+RealForensics [24] V - - 99.3 99.1 99.8 99.8 93.4 96.7 97.5 98.5
+A V-DFD [59] A V 74.9 73.3 99.6 99.7 58.4 55.4 100. 100. 86.0 85.0
+A V AD (LRS2) [19] A V 62.4 71.6 95.3 95.8 94.1 94.1 93.8 94.1 94.4 94.7
+A V AD (LRS3) [19] A V 70.7 80.5 91.0 92.3 91.6 92.7 91.4 93.1 91.3 92.7
+A VFF [40] A V 93.3 92.4 100. 100. 99.9 100. 99.4 99.8 98.2 98.1
+Ours (Decoder, V oxCeleb2) A V 98.6 97.9 99.6 98.1 99.7 97.4 99.6 96.7 99.6 97.4
+Ours (Decoder, LRS2) A V 96.7 94.6 99.3 96.3 99.5 96.1 99.5 95.3 99.4 95.9
+Ours (Sparse Encoder, LRS2) A V 94.0 95.4 99.3 96.6 99.3 95.2 99.0 90.9 99.2 94.2
+Ours (Sparse Encoder, V oxCeleb2) A V 96.5 95.8 98.3 91.2 99.2 93.9 99.4 94.1 98.9 93.1
+Table 1. Cross-Manipulation Detection on FakeA VCeleb:We report the Average Precision(AP) and AUC scores over one manipulation
+category while training on the rest of the data. For this, we consider four categories: (i)RVFA:Real Visual - Fake Audio (SV2TTS [27]),(ii)
+FVFA-FS: Fake Visual - Fake Audio (FaceSwap [30] + Wav2Lip [42] + SV2TTS [27]), (iii) FVFA-GAN: Fake Visual - Fake Audio
+(FaceSwapGAN [38] + Wav2Lip [42] + SV2TTS [27]), and (iv) FVFA-WL: Fake Visual - Fake Audio (Wav2Lip [42] + SV2TTS [27]).
+The column A VG-FVrefers to the mean of the performance achieved on the three Fake Visual categories. Bold highlights the best
+performance for every metric under each category.
+Method Modality KoDF [31]
+AP AUC
+Xception [43] V 76.9 77.7
+LipForensics [23] V 89.5 86.6
+FTCN [58] V 66.8 68.1
+RealForensics [24] V 95.7 93.6
+A V-DFD [59] A V 79.6 82.1
+A V AD [19] A V 87.6 86.9
+A VFF [40] A V 93.1 95.5
+Ours (Decoder, V oxCeleb2) A V 98.9 99.0
+Ours (Decoder, LRS2) A V 56.7 70.1
+Ours (Sparse Encoder, LRS2) A V 98.6 99.2
+Ours (Sparse Encoder, A V 94.4 96.9
+V oxCeleb2)
+Table 2. Cross-Dataset performance on KoDF: AP and AUC
+score(%) achieved on KoDF dataset by the models trained on
+FakeA VCeleb. The best results are highlighted in bold.
+the protocol adopted in [19, 40]. Since the length of videos
+in KoDF is much longer than those in FakeA VCeleb, we
+maxpooled the output of our pretraining model along the
+temporal dimension before passing it to the classiﬁcation
+model. Tab. 2 reports the results achieved on the KoDF
+dataset. As observed, we achieve state-of-the-art perfor-
+mance compared to that of the existing models. Trained
+on V oxCeleb2 and FakeA VCeleb, which comprise English
+videos, the model is still able to generalize well on the Ko-
+rean KoDF dataset.
+Temporal Deepfake Localization:We evaluate the pro-
+posed localization module on the LA V-DF [7, 9] dataset.
+Tab. 3 reports the performance achieved by the model com-
+pared to other existing works on the LA V-DF dataset. It
+can be seen that the (Decoder, V oxCeleb2) variant out-
+performs most of the existing works and the (Sparse En-
+coder, LRS2) variant achieves comparable performance to
+the ActionFormer [54]. MDS [14] and BMN [34], which
+only focus on visual information are ineffective for LA V-
+DF that include unimodal and multimodal deepfakes. Mul-
+timodal approaches [4, 7] achieve good performance at
+0.5 IoU threshold but drop signiﬁcantly by around 40%
+when the IoU threshold reaches 0.75. According to [56],
+this is attributed to the lack of proper feature enhance-
+ment for short deepfake segments, which is highly sensi-
+tive to the IoU metric. To tackle this, [45, 54, 56] imple-
+ments hierarchical feature processing that improves the per-
+formance even at higher IoU thresholds. The strong per-
+formance of our model even at 0.5 and 0.75 IoU, with a
+small parameter count of only 18.8M, shows that the frame-
+level synchronization features inferred by our pretraining
+model are effective for spotting even short deepfake seg-
+ments. The higher performance of BA-TFD+[9] is likely
+due to its larger model size; we observed that it has around
+150M parameters, whereas ours uses approximately 30M
+in the pretraining stage and 18.8M for localization. Sim-
+ilarly, UMMAFormer[56] may beneﬁt from its size and
+13832
+Authorized licensed use limited to: INDIAN INSTITUTE OF TECHNOLOGY DELHI. Downloaded on August 20,2026 at 14:43:03 UTC from IEEE Xplore.  Restrictions apply. 
+
+=== PAGE 8 ===
+Method AP@0.5 AP@0.75 AP@0.95
+MDS [14] 12.78 1.62 0.00
+BMN [34] 24.01 7.61 0.07
+A VFusion [4] 65.38 23.89 0.11
+BA-TFD [7] 76.90 38.50 0.25
+ActionFormer [54] 85.23 59.05 00.93
+TriDet [45] 86.33 70.23 03.05
+BA-TFD+ [9] 96.30 84.96 04.44
+UMMAFormer [56] 98.83 95.54 37.61
+Ours (Decoder, 87.40 66.80 05.72
+V oxCeleb2)
+Ours (Sparse Encoder, 82.91 60.29 02.22
+LRS2)
+Table 3. Temporal Localization on Lav-DF: We report Average
+Precision(%) achieved at an IoU thresholds of 0.5, 0.75, and 0.95
+on the LA V-DF dataset. The best scores are highlighted in bold.
+ActionFormer-inspired [54] hierarchical feature processing.
+Nevertheless, our model’s performance highlights the ef-
+fectiveness of our pretraining features, which are easily
+adaptable for deepfake temporal localization. This suggests
+promising directions for further exploiting these features
+speciﬁcally for deepfake localization.
+4.3. Ablation Studies
+Attention model: We analyze how the choice between the
+two variants of attention models (see Fig. 2) affects the
+performance concerning training efﬁciency and evaluation
+metrics. We pretrain both variants on the V oxCeleb2 and
+LRS2 datasets and use the features to train four classiﬁ-
+cation networks with the same architecture as in Fig. 3.
+The model is evaluated under cross-manipulation and cross-
+dataset generalization setup in Tab. 1 and Tab. 2, respec-
+tively. Although the decoder variant outperforms the sparse
+encoder variant, there is no signiﬁcant difference. However,
+the difference was signiﬁcantly visible in terms of training
+efﬁciency. We observed that for a batch size of 4, using
+NVIDIA A100-SXM4-40GB GPUD, the Sparse Encoder
+took 2 hrs to train a single epoch while the decoder vari-
+ant took 8 hrs. This can be attributed to the fact that since
+our model requires very local attention, the convolution-
+based attention can add enough information about tempo-
+ral synchronization with far less complex operations, thus
+achieving comparable performance with signiﬁcantly im-
+proved training speed.
+Effect of pretraining loss function: We evaluate the
+impact of our proposed loss values used for pretraining
+our model by comparing the performance of ‘Ours (De-
+coder, V oxCeleb2)’ model with that of the same architecture
+pretrained using InfoNCE [39] loss, similar to [19]. The
+AP and AUC scores achieved by the InfoNCE loss-guided
+model were 99.4% and 80.1% respectively compared to
+99.7% and 88.0% achieved by our proposed Gaussian tar-
+get loss-guided model. The improvement in performance
+by our proposed loss function can be attributed to the fact
+that while the InfoNCE tried to maximize the synchroniza-
+tion between the correct segment pairs, our proposed loss
+function also considers the relationship between each of the
+31 segment pairs, which may help the model understand
+relative synchronization better.
+Impact of Intra-modal Synchronization modules: To
+combine intra-modal and cross-modal features in the sec-
+ond stage, we compared features from AA and VV at-
+tention models with unimodal embeddings from the en-
+coders. As detailed in the supplementary material, uni-
+modal embeddings outperform intra-modal synchronization
+features by 0.1% and 3.8% in AP and AUC, respectively,
+leading us to select unimodal embeddings (see Fig. 3,
+Fig. 4). However, this raises concerns about the beneﬁt of
+using intra-modal synchronization alongside cross-modal
+synchronization. To assess its impact, we removed intra-
+modal synchronization modules during pretraining as well
+while keeping the second-stage classiﬁcation unchanged.
+On FakeA VCeleb [28], this approach yielded an AP of
+99.4% and an AUC of 79.7%. In contrast, incorporat-
+ing intra-modal synchronization, as proposed, improved AP
+and AUC to 99.7% and 88.0%, respectively. These results
+suggest that although intra-modal synchronization features
+are not directly used in the second stage, their pretraining
+losses positively impact the pipeline, particularly AUC. We
+conjecture that shared video and audio encoders across syn-
+chronization losses help unimodal embeddings capture es-
+sential and sufﬁcient information for intra-modal synchro-
+nization, improving classiﬁcation.
+5. Conclusion
+In this work, we propose a two-stage deepfake detection
+and localization frameworks where the ﬁrst stage of pre-
+training is common to both tasks. We propose temporal
+synchronization for learning intra-modal as well as cross-
+modal consistencies. Two variants of attention models are
+presented and their performance-speed trade-off for the task
+of pretraining and training on deepfake detection are inves-
+tigated. We show that our model is effective in detecting
+deepfakes and can also generalize on unseen manipulations
+and diverse dataset distribution. We also show that tempo-
+ral synchronization can also be applied to the task of mul-
+timodal deepfake temporal localization. A possible avenue
+of future research could be supplementing other generaliz-
+able representation learning along with synchronization to
+achieve more enriched feature sets.
+Acknowledgment: The computational work for this ar-
+ticle was partially performed on resources of the National
+Supercomputing Centre, Singapore (https://www.nscc.sg).
+13833
+Authorized licensed use limited to: INDIAN INSTITUTE OF TECHNOLOGY DELHI. Downloaded on August 20,2026 at 14:43:03 UTC from IEEE Xplore.  Restrictions apply. 
+
+=== PAGE 9 ===
+References
+[1] T. Afouras, J. S. Chung, A. Senior, O. Vinyals, and A.
+Zisserman. Deep audio-visual speech recognition. In
+arXiv:1809.02108, 2018.
+[2] Marcella Astrid, Enjie Ghorbel, and Djamila Aouada. De-
+tecting audio-visual deepfakes with ﬁne-grained inconsisten-
+cies. arXiv preprint arXiv:2408.06753, 2024.
+[3] Jimmy Lei Ba. Layer normalization. arXiv preprint
+arXiv:1607.06450, 2016.
+[4] Anurag Bagchi, Jazib Mahmood, Dolton Fernandes, and
+Ravi Kiran Sarvadevabhatla. Hear me out: Fusional ap-
+proaches for audio augmented temporal action localization.
+arXiv preprint arXiv:2106.14118, 2021.
+[5] John Burkardt. The truncated normal distribution. Depart-
+ment of Scientiﬁc Computing Website, Florida State Univer-
+sity, pages 1–35, 2014.
+[6] Fabian Caba Heilbron, Victor Escorcia, Bernard Ghanem,
+and Juan Carlos Niebles. Activitynet: A large-scale video
+benchmark for human activity understanding. In Proceed-
+ings of the ieee conference on computer vision and pattern
+recognition, pages 961–970, 2015.
+[7] Zhixi Cai, Kalin Stefanov, Abhinav Dhall, and Munawar
+Hayat. Do you really mean that? content driven audio-
+visual deepfake dataset and multimodal method for tempo-
+ral forgery localization. In 2022 International Conference
+on Digital Image Computing: Techniques and Applications
+(DICTA), pages 1–10. IEEE, 2022.
+[8] Zhixi Cai, Shreya Ghosh, Aman Pankaj Adatia, Mu-
+nawar Hayat, Abhinav Dhall, and Kalin Stefanov. Av-
+deepfake1m: A large-scale llm-driven audio-visual deepfake
+dataset. arXiv preprint arXiv:2311.15308, 2023.
+[9] Zhixi Cai, Shreya Ghosh, Abhinav Dhall, Tom Gedeon,
+Kalin Stefanov, and Munawar Hayat. Glitch in the ma-
+trix: A large scale benchmark for content driven audio-visual
+forgery detection and localization. Computer Vision and Im-
+age Understanding, 236:103818, 2023.
+[10] Honglie Chen, Weidi Xie, Triantafyllos Afouras, Ar-
+sha Nagrani, Andrea Vedaldi, and Andrew Zisserman.
+Audio-visual synchronisation in the wild. arXiv preprint
+arXiv:2112.04432, 2021.
+[11] Zongmei Chen, Xin Liao, Xiaoshuai Wu, and Yanx-
+iang Chen. Compressed deepfake video detection
+based on 3d spatiotemporal trajectories. arXiv preprint
+arXiv:2404.18149, 2024.
+[12] Harry Cheng, Yangyang Guo, Tianyi Wang, Qi Li, Xiaojun
+Chang, and Liqiang Nie. V oice-face homogeneity tells deep-
+fake. ACM Transactions on Multimedia Computing, Com-
+munications and Applications, 20(3):1–22, 2023.
+[13] Jongwook Choi, Taehoon Kim, Yonghyun Jeong, Seungryul
+Baek, and Jongwon Choi. Exploiting style latent ﬂows
+for generalizing deepfake detection video detection. arXiv
+preprint arXiv:2403.06592, 2024.
+[14] Komal Chugh, Parul Gupta, Abhinav Dhall, and Ra-
+manathan Subramanian. Not made for each other-audio-
+visual dissonance-based deepfake detection and localization.
+In Proceedings of the 28th ACM international conference on
+multimedia, pages 439–447, 2020.
+[15] J. S. Chung, A. Nagrani, and A. Zisserman. V oxceleb2: Deep
+speaker recognition. In INTERSPEECH, 2018.
+[16] Davide Cozzolino, Andreas Rössler, Justus Thies, Matthias
+Nießner, and Luisa Verdoliva. Id-reveal: Identity-aware
+deepfake video detection. In Proceedings of the IEEE/CVF
+international conference on computer vision , pages 15108–
+15117, 2021.
+[17] Brian Dolhansky, Joanna Bitton, Ben Pﬂaum, Jikuo Lu, Russ
+Howes, Menglin Wang, and Cristian Canton Ferrer. The
+deepfake detection challenge (dfdc) dataset, 2020.
+[18] Alexey Dosovitskiy. An image is worth 16x16 words:
+Transformers for image recognition at scale. arXiv preprint
+arXiv:2010.11929, 2020.
+[19] Chao Feng, Ziyang Chen, and Andrew Owens. Self-
+supervised video forensics by audio-visual anomaly detec-
+tion. In Proceedings of the IEEE/CVF Conference on Com-
+puter Vision and Pattern Recognition , pages 10491–10503,
+2023.
+[20] Shiming Ge, Fanzhao Lin, Chenyu Li, Daichi Zhang, Weip-
+ing Wang, and Dan Zeng. Deepfake video detection via
+predictive representation learning. ACM Transactions on
+Multimedia Computing, Communications, and Applications
+(TOMM), 18(2s):1–21, 2022.
+[21] Yuan Gong, Andrew Rouditchenko, Alexander H Liu, David
+Harwath, Leonid Karlinsky, Hilde Kuehne, and James Glass.
+Contrastive audio-visual masked autoencoder.arXiv preprint
+arXiv:2210.07839, 2022.
+[22] Qiqi Gu, Shen Chen, Taiping Yao, Yang Chen, Shouhong
+Ding, and Ran Yi. Exploiting ﬁne-grained face forgery clues
+via progressive enhancement learning. In Proceedings of the
+AAAI Conference on Artiﬁcial Intelligence , pages 735–743,
+2022.
+[23] Alexandros Haliassos, Konstantinos V ougioukas, Stavros
+Petridis, and Maja Pantic. Lips don’t lie: A generalisable
+and robust approach to face forgery detection. In Proceed-
+ings of the IEEE/CVF conference on computer vision and
+pattern recognition, pages 5039–5049, 2021.
+[24] Alexandros Haliassos, Rodrigo Mira, Stavros Petridis, and
+Maja Pantic. Leveraging real talking faces via self-
+supervision for robust forgery detection. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 14950–14962, 2022.
+[25] Baojin Huang, Zhongyuan Wang, Jifan Yang, Jiaxin Ai,
+Qin Zou, Qian Wang, and Dengpan Ye. Implicit identity
+driven deepfake face swapping detection. In Proceedings of
+the IEEE/CVF conference on computer vision and pattern
+recognition, pages 4490–4499, 2023.
+[26] Yonghyun Jeong, Doyeon Kim, Youngmin Ro, and Jongwon
+Choi. Frepgan: robust deepfake detection using frequency-
+level perturbations. In Proceedings of the AAAI conference
+on artiﬁcial intelligence, pages 1060–1068, 2022.
+[27] Ye Jia, Yu Zhang, Ron Weiss, Quan Wang, Jonathan
+Shen, Fei Ren, Patrick Nguyen, Ruoming Pang, Ignacio
+Lopez Moreno, Yonghui Wu, et al. Transfer learning from
+speaker veriﬁcation to multispeaker text-to-speech synthe-
+sis. Advances in neural information processing systems, 31,
+2018.
+13834
+Authorized licensed use limited to: INDIAN INSTITUTE OF TECHNOLOGY DELHI. Downloaded on August 20,2026 at 14:43:03 UTC from IEEE Xplore.  Restrictions apply. 
+
+=== PAGE 10 ===
+[28] Hasam Khalid, Shahroz Tariq, Minha Kim, and Simon S
+Woo. Fakeavceleb: A novel audio-video multimodal deep-
+fake dataset. arXiv preprint arXiv:2108.05080, 2021.
+[29] Aaditya Kharel, Manas Paranjape, and Aniket Bera. Df-
+transfusion: Multimodal deepfake detection via lip-audio
+cross-attention and facial self-attention. arXiv preprint
+arXiv:2309.06511, 2023.
+[30] Iryna Korshunova, Wenzhe Shi, Joni Dambre, and Lucas
+Theis. Fast face-swap using convolutional neural networks.
+In Proceedings of the IEEE international conference on com-
+puter vision, pages 3677–3685, 2017.
+[31] Patrick Kwon, Jaeseong You, Gyuhyeon Nam, Sungwoo
+Park, and Gyeongsu Chae. Kodf: A large-scale korean deep-
+fake detection dataset. In Proceedings of the IEEE/CVF
+international conference on computer vision , pages 10744–
+10753, 2021.
+[32] Lingzhi Li, Jianmin Bao, Ting Zhang, Hao Yang, Dong
+Chen, Fang Wen, and Baining Guo. Face x-ray for more gen-
+eral face forgery detection. In Proceedings of the IEEE/CVF
+conference on computer vision and pattern recognition ,
+pages 5001–5010, 2020.
+[33] Tianwei Lin, Xu Zhao, Haisheng Su, Chongjing Wang, and
+Ming Yang. Bsn: Boundary sensitive network for temporal
+action proposal generation. In Proceedings of the European
+conference on computer vision (ECCV), pages 3–19, 2018.
+[34] Tianwei Lin, Xiao Liu, Xin Li, Errui Ding, and Shilei Wen.
+Bmn: Boundary-matching network for temporal action pro-
+posal generation. In Proceedings of the IEEE/CVF inter-
+national conference on computer vision , pages 3889–3898,
+2019.
+[35] Zhengzhe Liu, Xiaojuan Qi, and Philip HS Torr. Global tex-
+ture enhancement for fake face detection in the wild. In Pro-
+ceedings of the IEEE/CVF conference on computer vision
+and pattern recognition, pages 8060–8069, 2020.
+[36] Yuchen Luo, Yong Zhang, Junchi Yan, and Wei Liu. Gen-
+eralizing face forgery detection with high-frequency fea-
+tures. In Proceedings of the IEEE/CVF Conference on Com-
+puter Vision and Pattern Recognition (CVPR), pages 16317–
+16326, 2021.
+[37] Trisha Mittal, Uttaran Bhattacharya, Rohan Chandra, Aniket
+Bera, and Dinesh Manocha. Emotions don’t lie: An audio-
+visual deepfake detection method using affective cues. In
+Proceedings of the 28th ACM international conference on
+multimedia, pages 2823–2832, 2020.
+[38] Yuval Nirkin, Yosi Keller, and Tal Hassner. Fsgan: Subject
+agnostic face swapping and reenactment. In Proceedings of
+the IEEE/CVF international conference on computer vision,
+pages 7184–7193, 2019.
+[39] Aaron van den Oord, Yazhe Li, and Oriol Vinyals. Repre-
+sentation learning with contrastive predictive coding. arXiv
+preprint arXiv:1807.03748, 2018.
+[40] Trevine Oorloff, Surya Koppisetti, Nicolò Bonettini, Di-
+vyaraj Solanki, Ben Colman, Yaser Yacoob, Ali Shahriyari,
+and Gaurav Bharaj. Avff: Audio-visual feature fusion for
+video deepfake detection. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition ,
+pages 27102–27112, 2024.
+[41] Guilin Pang, Baopeng Zhang, Zhu Teng, Zige Qi, and Jian-
+ping Fan. Mre-net: Multi-rate excitation network for deep-
+fake video detection.IEEE Transactions on Circuits and Sys-
+tems for Video Technology, 33(8):3663–3676, 2023.
+[42] KR Prajwal, Rudrabha Mukhopadhyay, Vinay P Nambood-
+iri, and CV Jawahar. A lip sync expert is all you need for
+speech to lip generation in the wild. In Proceedings of the
+28th ACM international conference on multimedia , pages
+484–492, 2020.
+[43] Andreas Rossler, Davide Cozzolino, Luisa Verdoliva, Chris-
+tian Riess, Justus Thies, and Matthias Nießner. Faceforen-
+sics++: Learning to detect manipulated facial images. In
+Proceedings of the IEEE/CVF international conference on
+computer vision, pages 1–11, 2019.
+[44] Bowen Shi, Wei-Ning Hsu, Kushal Lakhotia, and Abdelrah-
+man Mohamed. Learning audio-visual speech representa-
+tion by masked multimodal cluster prediction.arXiv preprint
+arXiv:2201.02184, 2022.
+[45] Dingfeng Shi, Yujie Zhong, Qiong Cao, Lin Ma, Jia Li, and
+Dacheng Tao. Tridet: Temporal action detection with relative
+boundary modeling. In Proceedings of the IEEE/CVF Con-
+ference on Computer Vision and Pattern Recognition, pages
+18857–18866, 2023.
+[46] Haisheng Su, Weihao Gan, Wei Wu, Yu Qiao, and Junjie
+Yan. Bsn++: Complementary boundary regressor with scale-
+balanced relation modeling for temporal action proposal gen-
+eration. In Proceedings of the AAAI conference on artiﬁcial
+intelligence, pages 2602–2610, 2021.
+[47] Rui Wang, Dengpan Ye, Long Tang, Yunming Zhang, and Ji-
+acheng Deng. Avt2-dwf: Improving deepfake detection with
+audio-visual fusion and dynamic weighting strategies. arXiv
+preprint arXiv:2403.14974, 2024.
+[48] Tianyi Wang and Kam Pui Chow. Noise based deepfake de-
+tection via multi-head relative-interaction. In Proceedings of
+the AAAI Conference on Artiﬁcial Intelligence, pages 14548–
+14556, 2023.
+[49] Zhendong Wang, Jianmin Bao, Wengang Zhou, Weilun
+Wang, and Houqiang Li. Altfreezing for more general video
+face forgery detection. InProceedings of the IEEE/CVF con-
+ference on computer vision and pattern recognition , pages
+4129–4138, 2023.
+[50] Yuxin Wu and Kaiming He. Group normalization. In Pro-
+ceedings of the European conference on computer vision
+(ECCV), pages 3–19, 2018.
+[51] Yuting Xu, Jian Liang, Gengyun Jia, Ziming Yang, Yanhao
+Zhang, and Ran He. Tall: Thumbnail layout for deepfake
+video detection. In Proceedings of the IEEE/CVF interna-
+tional conference on computer vision , pages 22658–22668,
+2023.
+[52] Yuting Xu, Jian Liang, Lijun Sheng, and Xiao-Yu
+Zhang. Towards generalizable deepfake video detection
+with thumbnail layout and graph reasoning. arXiv preprint
+arXiv:2403.10261, 2024.
+[53] Wenyuan Yang, Xiaoyu Zhou, Zhikai Chen, Bofei Guo,
+Zhongjie Ba, Zhihua Xia, Xiaochun Cao, and Kui Ren.
+Avoid-df: Audio-visual joint learning for detecting deepfake.
+IEEE Transactions on Information Forensics and Security ,
+18:2015–2029, 2023.
+13835
+Authorized licensed use limited to: INDIAN INSTITUTE OF TECHNOLOGY DELHI. Downloaded on August 20,2026 at 14:43:03 UTC from IEEE Xplore.  Restrictions apply. 
+
+=== PAGE 11 ===
+[54] Chen-Lin Zhang, Jianxin Wu, and Yin Li. Actionformer: Lo-
+calizing moments of actions with transformers. In European
+Conference on Computer Vision , pages 492–510. Springer,
+2022.
+[55] Daichi Zhang, Zihao Xiao, Shikun Li, Fanzhao Lin, Jian-
+min Li, and Shiming Ge. Learning natural consistency rep-
+resentation for face forgery video detection. arXiv preprint
+arXiv:2407.10550, 2024.
+[56] Rui Zhang, Hongxia Wang, Mingshan Du, Hanqing Liu,
+Yang Zhou, and Qiang Zeng. Ummaformer: A univer-
+sal multimodal-adaptive transformer framework for tempo-
+ral forgery localization. In Proceedings of the 31st ACM
+International Conference on Multimedia, pages 8749–8759,
+2023.
+[57] Hanqing Zhao, Wenbo Zhou, Dongdong Chen, Tianyi Wei,
+Weiming Zhang, and Nenghai Yu. Multi-attentional deep-
+fake detection. In Proceedings of the IEEE/CVF conference
+on computer vision and pattern recognition , pages 2185–
+2194, 2021.
+[58] Yinglin Zheng, Jianmin Bao, Dong Chen, Ming Zeng, and
+Fang Wen. Exploring temporal coherence for more gen-
+eral video face forgery detection. In Proceedings of the
+IEEE/CVF international conference on computer vision ,
+pages 15044–15054, 2021.
+[59] Yipin Zhou and Ser-Nam Lim. Joint audio-visual deepfake
+detection. In Proceedings of the IEEE/CVF International
+Conference on Computer Vision, pages 14800–14809, 2021.
+[60] Heqing Zou, Meng Shen, Yuchen Hu, Chen Chen, Eng Siong
+Chng, and Deepu Rajan. Cross-modality and within-
+modality regularization for audio-visual deepfake detection.
+In ICASSP 2024-2024 IEEE International Conference on
+Acoustics, Speech and Signal Processing (ICASSP) , pages
+4900–4904. IEEE, 2024.
+13836
+Authorized licensed use limited to: INDIAN INSTITUTE OF TECHNOLOGY DELHI. Downloaded on August 20,2026 at 14:43:03 UTC from IEEE Xplore.  Restrictions apply. 
+

@@ -50,35 +50,57 @@ def run_epoch(
     loader,
     device: torch.device,
     optimizer=None,
-) -> tuple[float, float]:
+    pos_weight: torch.Tensor | None = None,
+) -> dict[str, float]:
     train_mode = optimizer is not None
     classifier.train(train_mode)
     pretrain.eval()
 
-    bce = nn.BCEWithLogitsLoss()
+    bce = nn.BCEWithLogitsLoss(pos_weight=pos_weight) if pos_weight is not None else nn.BCEWithLogitsLoss()
     total_loss = 0.0
     correct = 0
     total = 0
+    real_correct = 0
+    real_total = 0
+    fake_correct = 0
+    fake_total = 0
 
     for batch in loader:
         features = infer_features(pretrain, batch, device)
         logits = classifier(features)
         labels = batch["labels"].to(device)
 
+        loss = bce(logits, labels)
         if train_mode:
-            loss = bce(logits, labels)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
-            total_loss += float(loss.item())
+        total_loss += float(loss.item())
 
         preds = (torch.sigmoid(logits) >= 0.5).long()
-        correct += int((preds == labels.long()).sum().item())
+        labels_long = labels.long()
+        correct += int((preds == labels_long).sum().item())
         total += labels.numel()
 
-    avg_loss = total_loss / max(len(loader), 1) if train_mode else 0.0
+        real_mask = (labels_long == 1)
+        fake_mask = (labels_long == 0)
+        real_total += int(real_mask.sum().item())
+        fake_total += int(fake_mask.sum().item())
+        real_correct += int((preds[real_mask] == 1).sum().item()) if real_total > 0 else 0
+        fake_correct += int((preds[fake_mask] == 0).sum().item()) if fake_total > 0 else 0
+
+    avg_loss = total_loss / max(len(loader), 1)
     acc = correct / max(total, 1)
-    return avg_loss, acc
+    real_acc = real_correct / max(real_total, 1) if real_total > 0 else 0.0
+    fake_acc = fake_correct / max(fake_total, 1) if fake_total > 0 else 0.0
+    balanced_acc = 0.5 * (real_acc + fake_acc)
+    return {
+        "loss": avg_loss,
+        "acc": acc,
+        "real_acc": real_acc,
+        "fake_acc": fake_acc,
+        "balanced_acc": balanced_acc,
+    }
 
 
 def main() -> None:
@@ -121,33 +143,46 @@ def main() -> None:
     train_loader = make_loader(cfg, split="train", shuffle=True, batch_size=train_cfg["batch_size"])
     val_loader = make_loader(cfg, split="val", shuffle=False, batch_size=train_cfg["batch_size"])
 
+    # Compute pos_weight for class imbalance (LipSyncTimit ~15:1 Fake:Real ratio)
+    pos_weight = None
+    if "pos_weight" in train_cfg and train_cfg["pos_weight"] is not None:
+        pos_weight = torch.tensor([float(train_cfg["pos_weight"])], device=device)
+
     opt = AdamW(classifier.parameters(), lr=train_cfg["lr"], weight_decay=train_cfg["weight_decay"])
-    # Matches the authors' reference (model/class_model.py::
-    # ClassificationModel.configure_optimizers): AdamW + CosineAnnealingLR.
-    scheduler = CosineAnnealingLR(opt, T_max=1000, eta_min=1e-5)
+    # Cosine scheduler annealed over the actual number of epochs
+    scheduler = CosineAnnealingLR(opt, T_max=train_cfg["epochs"], eta_min=1e-5)
     out_dir = Path(cfg["paths"]["output_dir"]) / "classify"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    best_acc = 0.0
+    best_val_loss = float("inf")
+    best_balanced_acc = 0.0
     for epoch in range(1, train_cfg["epochs"] + 1):
-        tr_loss, tr_acc = run_epoch(pretrain, classifier, train_loader, device, optimizer=opt)
-        _, val_acc = run_epoch(pretrain, classifier, val_loader, device, optimizer=None)
+        tr_stats = run_epoch(pretrain, classifier, train_loader, device, optimizer=opt, pos_weight=pos_weight)
+        val_stats = run_epoch(pretrain, classifier, val_loader, device, optimizer=None, pos_weight=pos_weight)
         scheduler.step()
         print(
-            f"Epoch {epoch} | train_loss={tr_loss:.4f} train_acc={tr_acc:.3f} val_acc={val_acc:.3f} lr={opt.param_groups[0]['lr']:.2e}"
+            f"Epoch {epoch:3d} | "
+            f"train_loss={tr_stats['loss']:.4f} train_bacc={tr_stats['balanced_acc']:.3f} | "
+            f"val_loss={val_stats['loss']:.4f} val_acc={val_stats['acc']:.3f} "
+            f"val_bacc={val_stats['balanced_acc']:.3f} (real={val_stats['real_acc']:.2f}, fake={val_stats['fake_acc']:.2f}) | "
+            f"lr={opt.param_groups[0]['lr']:.2e}"
         )
 
-        if val_acc >= best_acc:
-            best_acc = val_acc
+        # Track best model by lowest validation loss (avoids majority-class collapse)
+        if val_stats["loss"] < best_val_loss:
+            best_val_loss = val_stats["loss"]
+            best_balanced_acc = val_stats["balanced_acc"]
             save_checkpoint(
                 out_dir / "classifier_best.pt",
                 model_state=classifier.state_dict(),
                 pretrain_ckpt=str(args.pretrain_ckpt),
-                val_acc=val_acc,
+                val_loss=val_stats["loss"],
+                val_acc=val_stats["acc"],
+                val_balanced_acc=val_stats["balanced_acc"],
                 config=cfg,
             )
 
-    print(f"Best val accuracy: {best_acc:.3f}")
+    print(f"Best val loss: {best_val_loss:.4f} (balanced acc: {best_balanced_acc:.3f})")
 
 
 if __name__ == "__main__":

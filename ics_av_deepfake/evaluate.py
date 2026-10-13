@@ -105,13 +105,17 @@ def main() -> None:
     groups = cfg["eval"]["manipulation_groups"]
     cats = np.array(categories)
     for name, cat in groups.items():
-        mask = cats == cat
+        # Evaluate each fake manipulation category against RealVideo
+        mask = (cats == cat) | (cats == "RealVideo")
         m = metrics_for_mask(scores, labels, mask)
-        print(f"  {name:12s} ({cat}): AP={m['ap']:.3f} AUC={m['auc']:.3f} n={m['n']}")
+        fake_count = int((labels[mask] == 0).sum())
+        real_count = int((labels[mask] == 1).sum())
+        print(f"  {name:12s} ({cat} vs Real): AP={m['ap']:.3f} AUC={m['auc']:.3f} n={m['n']} (fakes={fake_count}, reals={real_count})")
 
     real_mask = cats == "RealVideo"
-    m = metrics_for_mask(scores, labels, real_mask)
-    print(f"  {'RealVideo':12s}: AP={m['ap']:.3f} AUC={m['auc']:.3f} n={m['n']}")
+    real_scores = scores[real_mask]
+    real_acc = float((real_scores >= 0.5).mean()) if len(real_scores) > 0 else 0.0
+    print(f"  {'RealVideo':12s}: n={real_mask.sum()} Real-Recall/Accuracy={real_acc:.3f} (mean_prob={real_scores.mean():.3f})")
 
 
 if __name__ == "__main__":
